@@ -29,6 +29,12 @@ jobs:
         run: npm run build
       - name: Verify exported pages and local assets
         run: npm run verify:export
+      - name: Generate sitemap and SEO audit
+        run: python3 scripts/seo-monitor.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seo-build-report
+          path: seo-report.json
       - name: Configure Pages
         uses: actions/configure-pages@v5
       - name: Upload Pages artifact
