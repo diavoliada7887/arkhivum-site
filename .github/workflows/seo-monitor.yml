@@ -5,15 +5,38 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: seo-history
+  cancel-in-progress: false
 jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - run: python3 scripts/seo-monitor.py --live
+      - name: Restore rolling technical history
+        uses: actions/cache/restore@v4
+        with:
+          path: seo-history
+          key: seo-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            seo-history-v1-
+      - name: Audit live site
+        run: |
+          mkdir -p seo-history
+          if ! python3 scripts/seo-monitor.py --live; then
+            python3 -c 'import json,datetime; print(json.dumps({"date":datetime.datetime.now(datetime.timezone.utc).isoformat(),"failed":"Live audit failed; inspect run log"}))' > seo-report.json
+          fi
+          cp seo-report.json "seo-history/$(date -u +%F).json"
+          python3 scripts/seo-dashboard.py
+      - uses: actions/cache/save@v4
+        with:
+          path: seo-history
+          key: seo-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: seo-report
-          path: seo-report.json
-          retention-days: 30
+          path: |
+            seo-report.json
+            seo-dashboard.html
+            seo-history/
+          retention-days: 90
