@@ -1,3 +1,11 @@
+import type { Metadata } from "next";
+
+export const metadata: Metadata = {
+  title: "О компании",
+  description: "Команда Архивум: оцифровка архивов, обработка метаданных и разработка программных решений.",
+  alternates: { canonical: "/about/" },
+};
+
 import { ContactBand, PageShell } from "../components";
 
 export default function AboutPage() {
