@@ -5,6 +5,7 @@ import { sitePath } from "./site-path";
 import styles from "./home.module.css";
 
 export const metadata: Metadata = {
+  alternates: { canonical: "/" },
   title: { absolute: "Архивум — оцифровка, разработка ПО и автоматизация" },
   description:
     "Сохраняем ценное. Создаём новое. Оцифровка и архивные технологии, разработка программного обеспечения, обработка данных и автоматизация процессов.",
