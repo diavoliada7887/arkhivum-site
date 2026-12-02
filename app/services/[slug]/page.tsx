@@ -27,13 +27,15 @@ export async function generateMetadata({
   params: Promise<{ slug: string }>;
 }): Promise<Metadata> {
   const { slug } = await params;
+  if (slug === "organization-binding") return { alternates: { canonical: "/services/archive-ordering/" }, robots: { index: false, follow: true } };
   const service = serviceBySlug[slug];
   return service
     ? {
         title: service.title,
         description: service.short,
+        ...(softwareServiceRoutes[slug] ? { robots: { index: false, follow: true } } : {}),
         alternates: {
-          canonical: `https://diavoliada7887.github.io${sitePath(softwareServiceRoutes[slug] ?? `/services/${slug}`)}/`,
+          canonical: `${softwareServiceRoutes[slug] ?? `/services/${slug}`}/`,
         },
       }
     : {};
