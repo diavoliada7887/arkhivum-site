@@ -20,7 +20,7 @@ export async function generateMetadata({
 }): Promise<Metadata> {
   const { slug } = await params;
   const item = softwareCapabilities.find((item) => item.slug === slug);
-  return item ? { title: item.title, description: item.short } : {};
+  return item ? { title: item.title, description: item.short, alternates: { canonical: `/software/${slug}/` } } : {};
 }
 const visuals: Record<string, VisualKey> = {
   "data-processing": "sboeboy",
