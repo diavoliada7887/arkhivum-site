@@ -8,7 +8,7 @@
   "scripts": {
     "install:ci": "bash scripts/install-ci.sh",
     "dev": "next dev",
-    "build": "next build --webpack",
+    "build": "next build --webpack && python3 scripts/seo-monitor.py",
     "start": "next start",
     "test": "npm run build && npm run verify:export && npm run test:architecture",
     "validate:artifact": "bash scripts/validate-artifact.sh",
