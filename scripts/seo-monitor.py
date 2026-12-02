@@ -43,7 +43,7 @@ def fetch(url):
     except (OSError,ValueError) as e: return 0,url,str(e),round((time.monotonic()-start)*1000),''
 
 def main():
-    a=argparse.ArgumentParser();a.add_argument('--base',default='https://arkhivum.ru/');a.add_argument('--root',default='out');a.add_argument('--live',action='store_true');a.add_argument('--report',default='seo-report.json');args=a.parse_args()
+    a=argparse.ArgumentParser();a.add_argument('--base',default='https://arkhivum.ru/');a.add_argument('--root',default='out');a.add_argument('--live',action='store_true');a.add_argument('--strict',action='store_true');a.add_argument('--report',default='seo-report.json');args=a.parse_args()
     base=args.base.rstrip('/')+'/';root=Path(args.root);rows=[];pages={}; broken=[]
     if args.live:
         code,_,xml,_,_=fetch(urljoin(base,'sitemap.xml'))
@@ -90,4 +90,5 @@ def main():
     report=dict(date=datetime.now(timezone.utc).isoformat(),mode='live' if args.live else 'export',base=base,page_count=len(rows),pages_with_issues=sum(bool(r['issues']) for r in rows),broken_links=broken,pages=rows)
     Path(args.report).write_text(json.dumps(report,ensure_ascii=False,indent=2))
     print('SEO:',len(rows),'pages;',report['pages_with_issues'],'with warnings;',len(broken),'broken links')
+    if args.strict and (report['pages_with_issues'] or broken): raise SystemExit(1)
 if __name__=='__main__': main()
