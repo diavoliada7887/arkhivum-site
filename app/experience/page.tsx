@@ -1,3 +1,11 @@
+import type { Metadata } from "next";
+
+export const metadata: Metadata = {
+  title: "Реализованные проекты",
+  description: "Примеры оцифровки исторических фондов, массовой обработки документов и загрузки архивных данных.",
+  alternates: { canonical: "/experience/" },
+};
+
 import { CaseCard, ContactBand, PageShell } from "../components";
 import { cases } from "../content";
 
