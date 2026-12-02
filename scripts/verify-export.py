@@ -6,7 +6,7 @@ import hashlib
 import re
 
 root = Path('out')
-prefix = '/arkhivum-site'
+prefix = ''
 errors = []
 references = set()
 
@@ -27,7 +27,7 @@ def check_url(value):
     if url.scheme or url.netloc or not url.path:
         return
     if not url.path.startswith(prefix + '/'):
-        errors.append(f'URL without Pages base path: {value}')
+        errors.append(f'URL without root path: {value}')
         return
     rel = unquote(url.path[len(prefix) + 1:])
     references.add(rel)
