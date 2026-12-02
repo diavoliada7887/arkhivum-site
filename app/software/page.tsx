@@ -8,6 +8,7 @@ import { SolutionVisual } from "./SolutionVisual";
 import { CaseEvidence, ProductTeaser, TechnicalFlow } from "./Portfolio";
 
 export const metadata: Metadata = {
+  alternates: { canonical: "/software/" },
   title: "Данные, базы, серверные решения и автоматизация",
   description:
     "Инженерия данных, базы и интеграции, серверная обработка и хранение. Производственные технологии OCR, PDF/A, контроля файлов и прикладные программы.",
