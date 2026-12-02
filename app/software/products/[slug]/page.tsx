@@ -22,6 +22,7 @@ export async function generateMetadata({
     ? {
         title: `${product.label} — ${product.title}`,
         description: product.problem,
+        alternates: { canonical: `/software/products/${slug}/` },
       }
     : {};
 }
