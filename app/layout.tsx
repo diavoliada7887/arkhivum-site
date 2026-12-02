@@ -4,6 +4,7 @@ import "./globals.css";
 import "./software/solutions.css";
 
 export const metadata: Metadata = {
+  metadataBase: new URL("https://arkhivum.ru"),
   title: {
     default: "Архивум — оцифровка, данные и программные решения",
     template: "%s — Архивум",
