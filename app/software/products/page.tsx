@@ -12,6 +12,7 @@ import { EngineeringEntry } from "../Portfolio";
 import { softwareProducts } from "../products";
 
 export const metadata: Metadata = {
+  alternates: { canonical: "/software/products/" },
   title: "Инженерные решения и собственные приложения",
   description:
     "Контроль файловых массивов, конвейер PDF/A, извлечение реквизитов, навигация PDF, обработка изображений и мониторинг. Собственные приложения «Хвать», «Профицит» и RPG Life.",
