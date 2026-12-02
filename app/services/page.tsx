@@ -5,6 +5,7 @@ import { ContactBand, PageShell, ServiceCard } from "../components";
 import { digitizationServices } from "../content";
 
 export const metadata: Metadata = {
+  alternates: { canonical: "/services/" },
   title: "Услуги оцифровки и архивной обработки",
   description:
     "Оцифровка книг, газет, документов, упорядочивание и переплёт. Базы данных и программная разработка — в самостоятельном направлении.",
