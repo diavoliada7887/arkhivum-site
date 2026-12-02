@@ -20,8 +20,8 @@ const allHrefs = (html) => [...html.matchAll(/href="([^"]+)"/g)].map(([, href]) 
 
 test("company home preserves both directions and adds commercial evidence", () => {
   const home = main(read());
-  assert.ok(home.includes('/arkhivum-site/digitization/'));
-  assert.ok(home.includes('/arkhivum-site/software/'));
+  assert.ok(home.includes('/digitization/'));
+  assert.ok(home.includes('/software/'));
   assert.match(home, /От бумажного оригинала/);
   assert.match(read("digitization"), /Упорядочим и оцифруем архив/);
   assert.match(read("software"), /Программные решения для сложных задач/);
@@ -35,8 +35,8 @@ test("digitization catalogue excludes software services but retains physical ser
         (href) => !/archive-software|databases-integrations/.test(href),
       ),
     );
-    assert.ok(hrefs.includes("/arkhivum-site/services/books/"));
-    assert.ok(hrefs.includes("/arkhivum-site/services/binding/"));
+    assert.ok(hrefs.includes("/services/books/"));
+    assert.ok(hrefs.includes("/services/binding/"));
   }
 });
 
@@ -46,12 +46,12 @@ test("legacy software URLs have static redirects, canonical URLs and visible fal
     ["archive-software", "document-automation"],
   ]) {
     const html = read(`services/${old}`);
-    const target = `/arkhivum-site/software/${destination}/`;
+    const target = `/software/${destination}/`;
     assert.ok(html.includes(`0;url=${target}`));
     assert.ok(html.includes(`href="${target}"`));
     assert.ok(
       html.includes(
-        `rel="canonical" href="https://diavoliada7887.github.io${target}"`,
+        `rel="canonical" href="https://arkhivum.ru${target}"`,
       ),
     );
   }
@@ -60,12 +60,12 @@ test("legacy software URLs have static redirects, canonical URLs and visible fal
 test("database and server competencies are explicit and connected to real evidence", () => {
   const software = main(read("software"));
   for (const route of ["databases-integrations", "server-solutions"]) {
-    assert.ok(software.includes(`/arkhivum-site/software/${route}/`));
+    assert.ok(software.includes(`/software/${route}/`));
     assert.match(read(`software/${route}`), /<h1[ >]/);
   }
   const databases = main(read("software/databases-integrations"));
   for (const slug of ["shalya", "database-flow"])
-    assert.ok(databases.includes(`/arkhivum-site/experience/${slug}/`));
+    assert.ok(databases.includes(`/experience/${slug}/`));
   assert.match(databases, /конкретных проектов/);
 });
 
@@ -85,7 +85,7 @@ test("portfolio separates engineering from applications and provides substantive
     "rpg-life",
   ];
   for (const slug of slugs) {
-    assert.ok(catalogue.includes(`/arkhivum-site/software/products/${slug}/`));
+    assert.ok(catalogue.includes(`/software/products/${slug}/`));
     const page = main(read(`software/products/${slug}`));
     for (const section of [
       "Что уже реализовано",
@@ -122,7 +122,7 @@ test("all HTML fragment links resolve and each new page has a unique title and o
       const [path, fragment] = href.split("#");
       if (!fragment) continue;
       const dest = path
-        ? join(root, path.replace(/^\/arkhivum-site\//, ""), "index.html")
+        ? join(root, path.replace(/^\//, ""), "index.html")
         : file;
       assert.ok(
         pages.get(dest)?.includes(`id="${decodeURIComponent(fragment)}"`),
@@ -146,13 +146,13 @@ test("all HTML fragment links resolve and each new page has a unique title and o
 
 test("commercial journey exposes logistics, archive pricing and a quote form", () => {
   const digitization = main(read("digitization"));
-  assert.ok(digitization.includes("/arkhivum-site/industries/logistics/"));
+  assert.ok(digitization.includes("/industries/logistics/"));
   assert.match(digitization, /Пока сотрудники ищут документы/);
   assert.match(digitization, /От оценки архива до готового результата/);
 
   const logistics = main(read("industries/logistics"));
   assert.match(logistics, /архив транспортной компании/i);
-  assert.ok(logistics.includes("/arkhivum-site/prices/#archive-processing"));
+  assert.ok(logistics.includes("/prices/#archive-processing"));
 
   const prices = main(read("prices"));
   for (const id of ["digitization-prices", "archive-processing", "box-calculation"])
@@ -170,7 +170,7 @@ test("software navigation has four primary controls and discoverable native subm
   assert.match(nav, /<details[^>]*class="competence-menu"/);
   assert.match(nav, /<summary>/);
   for (const route of ["databases-integrations", "server-solutions"])
-    assert.ok(nav.includes(`/arkhivum-site/software/${route}/`));
+    assert.ok(nav.includes(`/software/${route}/`));
   const primary = nav.replace(/<details[\s\S]*?<\/details>/, "");
   assert.equal((primary.match(/<a\b/g) ?? []).length + 1, 4);
 });
@@ -192,15 +192,15 @@ test("each product has a distinct labelled visual, a mobile asset, and an early 
     const html = main(read(`software/products/${slug}`));
     assert.ok(html.includes(`data-visual="${slug}"`), slug);
     assert.ok(
-      html.includes(`/arkhivum-site/assets/solutions/${slug}.svg`),
+      html.includes(`/assets/solutions/${slug}.svg`),
       slug,
     );
     assert.ok(
-      html.includes(`/arkhivum-site/assets/solutions/${slug}-mobile.svg`),
+      html.includes(`/assets/solutions/${slug}-mobile.svg`),
       slug,
     );
     assert.ok(
-      html.indexOf("/arkhivum-site/contact/") < html.indexOf("data-visual="),
+      html.indexOf("/contact/") < html.indexOf("data-visual="),
       slug,
     );
     assert.match(
