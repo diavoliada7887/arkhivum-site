@@ -13,6 +13,7 @@ import {
 import { cases, digitizationServices } from "../content";
 
 export const metadata: Metadata = {
+  alternates: { canonical: "/digitization/" },
   title: "Оцифровка и архивные технологии",
   description:
     "Оцифровка книг, документов, периодики и архивных фондов. Оборудование, проекты, цены и полный цикл подготовки электронных коллекций.",
