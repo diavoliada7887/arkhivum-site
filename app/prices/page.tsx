@@ -1,3 +1,11 @@
+import type { Metadata } from "next";
+
+export const metadata: Metadata = {
+  title: "Цены на оцифровку и архивную обработку",
+  description: "Ориентиры стоимости сканирования книг, газет и документов, упорядочивания архивов и разработки ПО.",
+  alternates: { canonical: "/prices/" },
+};
+
 import Link from "next/link";
 import { ContactBand, PageShell } from "../components";
 
