@@ -1,3 +1,11 @@
+import type { Metadata } from "next";
+
+export const metadata: Metadata = {
+  title: "Оборудование для оцифровки",
+  description: "Планетарные и поточные сканеры для книг, архивных документов и оригиналов разных форматов.",
+  alternates: { canonical: "/equipment/" },
+};
+
 import Link from "next/link";
 import { sitePath } from "../site-path";
 import { ContactBand, PageShell } from "../components";
