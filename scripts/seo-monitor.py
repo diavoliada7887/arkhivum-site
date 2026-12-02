@@ -43,7 +43,7 @@ def fetch(url):
     except (OSError,ValueError) as e: return 0,url,str(e),round((time.monotonic()-start)*1000),''
 
 def main():
-    a=argparse.ArgumentParser();a.add_argument('--base',default='https://diavoliada7887.github.io/arkhivum-site/');a.add_argument('--root',default='out');a.add_argument('--live',action='store_true');a.add_argument('--report',default='seo-report.json');args=a.parse_args()
+    a=argparse.ArgumentParser();a.add_argument('--base',default='https://arkhivum.ru/');a.add_argument('--root',default='out');a.add_argument('--live',action='store_true');a.add_argument('--report',default='seo-report.json');args=a.parse_args()
     base=args.base.rstrip('/')+'/';root=Path(args.root);rows=[];pages={}; broken=[]
     if args.live:
         code,_,xml,_,_=fetch(urljoin(base,'sitemap.xml'))
