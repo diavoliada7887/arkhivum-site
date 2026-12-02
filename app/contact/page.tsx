@@ -1,3 +1,11 @@
+import type { Metadata } from "next";
+
+export const metadata: Metadata = {
+  title: "Контакты и расчёт проекта",
+  description: "Обсудите оцифровку, архивную обработку или разработку ПО. Контакты и форма подготовки заявки.",
+  alternates: { canonical: "/contact/" },
+};
+
 import { PageShell } from "../components";
 import { QuoteForm } from "./QuoteForm";
 
