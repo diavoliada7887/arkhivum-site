@@ -5,6 +5,7 @@ import { sitePath } from "../../site-path";
 import styles from "./logistics.module.css";
 
 export const metadata: Metadata = {
+  alternates: { canonical: "/industries/logistics/" },
   title: "Архивная обработка для транспортных компаний",
   description:
     "Разбор, оцифровка и индексация архивов перевозчиков и экспедиторов. Накладные, договоры, путевые листы и первичные документы.",
