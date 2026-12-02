@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import { sitePath } from "../../site-path";
 import { notFound } from "next/navigation";
 import Link from "next/link";
@@ -8,6 +9,12 @@ export const dynamicParams = false;
 
 export function generateStaticParams() {
   return cases.map((item) => ({ slug: item.slug }));
+}
+
+export async function generateMetadata({ params }: { params: Promise<{ slug: string }> }): Promise<Metadata> {
+  const { slug } = await params;
+  const item = caseBySlug[slug];
+  return item ? { title: item.title, description: item.lead, alternates: { canonical: `/experience/${slug}/` } } : {};
 }
 
 export default async function ExperienceDetailPage({
