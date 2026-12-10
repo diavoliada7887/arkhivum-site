@@ -7,6 +7,7 @@ on:
       - hvati-autonomous-v04
       - hvati-autonomous-v05
       - hvati-autonomous-v06
+      - hvati-v4-autonomous
     paths:
       - 'hvati/**'
       - '.github/workflows/build-hvati-apk.yml'
@@ -55,7 +56,7 @@ jobs:
 
       - name: Test metadata estimates
         run: |
-          python -m pip install yt-dlp==2026.8.19
+          python -m pip install yt-dlp==2026.12.6
           python -m unittest discover -s hvati/tests -v
 
       - name: Build debug APK
@@ -80,7 +81,7 @@ jobs:
             --v1-signing-enabled true \
             --v2-signing-enabled true \
             --v3-signing-enabled true \
-            --out Hvati-v1.0.2.apk \
+            --out Hvati-v4.0-beta.apk \
             hvati/app/build/outputs/apk/debug/app-debug.apk
 
       - name: Verify APK
@@ -88,13 +89,13 @@ jobs:
           APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
           AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)"
           echo "=== APK SIGNATURE ==="
-          "$APKSIGNER" verify --verbose --print-certs Hvati-v1.0.2.apk
+          "$APKSIGNER" verify --verbose --print-certs Hvati-v4.0-beta.apk
           echo "=== APK BADGING ==="
-          python hvati/tools/verify_apk.py Hvati-v1.0.2.apk "$AAPT"
+          python hvati/tools/verify_apk.py Hvati-v4.0-beta.apk "$AAPT"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: Hvati-v1.0.2
-          path: Hvati-v1.0.2.apk
-          retention-days: 1
+          name: Hvati-v4.0-beta
+          path: Hvati-v4.0-beta.apk
+          retention-days: 14
