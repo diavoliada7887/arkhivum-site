@@ -1,5 +1,7 @@
 """Check built APK bytes, not just source resources. Run after apksigner verify."""
 import io
+import re
+from pathlib import Path
 import struct
 import subprocess
 import sys
@@ -23,12 +25,30 @@ with zipfile.ZipFile(apk) as archive:
     badging = subprocess.check_output([aapt, 'dump', 'badging', apk], text=True)
     assert "versionCode='41'" in badging and "versionName='4.1-beta'" in badging
     print('PASS package, version, manifest and DEX components')
-    for name in ('ic_launcher.xml', 'ic_launcher_round.xml'):
-        paths = [n for n in names if 'mipmap-anydpi-v26' in n and n.endswith('/' + name)]
-        assert len(paths) == 1, (name, paths)
-        xml = subprocess.check_output([aapt, 'dump', 'xmltree', apk, paths[0]], text=True)
-        assert all(tag in xml for tag in ('adaptive-icon', 'background', 'foreground')), name
-    pngs = [n for n in names if 'ic_launcher' in n and n.endswith('.png')]
+    # Release resource optimization may rename ZIP paths. Resolve the real
+    # entries by their logical names in the compiled resource table.
+    aapt2 = str(Path(aapt).with_name("aapt2"))
+    resource_table = subprocess.check_output([aapt2, "dump", "resources", apk], text=True)
+    icon_names = ("ic_launcher", "ic_launcher_round", "ic_launcher_foreground")
+    icon_files = {name: set() for name in icon_names}
+    current = None
+    for line in resource_table.splitlines():
+        header = re.match(r"^\s*resource\s+0x[0-9a-fA-F]+\s+(\S+)", line)
+        if header:
+            logical = header.group(1).rstrip(":").split(":")[-1]
+            entry = logical.removeprefix("mipmap/") if logical.startswith("mipmap/") else None
+            current = entry if entry in icon_files else None
+            continue
+        if current:
+            path = re.search(r"res/[^\s\")]+\.(?:png|xml)\b", line)
+            if path and path.group() in names:
+                icon_files[current].add(path.group())
+    for name in icon_names[:2]:
+        paths = [path for path in icon_files[name] if path.endswith(".xml")]
+        assert len(paths) == 1, (name, icon_files)
+        xml = subprocess.check_output([aapt, "dump", "xmltree", apk, paths[0]], text=True)
+        assert all(tag in xml for tag in ("adaptive-icon", "background", "foreground")), name
+    pngs = sorted({path for matching in icon_files.values() for path in matching if path.endswith(".png")})
     assert len(pngs) == 15, pngs
     for name in pngs:
         data = archive.read(name)
