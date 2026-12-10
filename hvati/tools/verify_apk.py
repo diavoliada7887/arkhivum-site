@@ -20,7 +20,7 @@ with zipfile.ZipFile(apk) as archive:
     assert 'foregroundServiceType' in manifest
     assert 'com.oksana.hvati.autonomous' in manifest
     badging = subprocess.check_output([aapt, 'dump', 'badging', apk], text=True)
-    assert "versionCode='15'" in badging and "versionName='1.0.2'" in badging
+    assert "versionCode='40'" in badging and "versionName='4.0-beta'" in badging
     print('PASS package, version, manifest and DEX components')
     for name in ('ic_launcher.xml', 'ic_launcher_round.xml'):
         paths = [n for n in names if 'mipmap-anydpi-v26' in n and n.endswith('/' + name)]
