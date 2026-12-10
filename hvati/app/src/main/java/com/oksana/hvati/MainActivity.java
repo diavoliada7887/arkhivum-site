@@ -68,7 +68,10 @@ public class MainActivity extends Activity {
     private LinearLayout historyContainer;
     private LinearLayout afterDownloadActions;
     private Button retryButton;
+    private String selectedMode = "720";
     private Button mode240;
+    private Button imageMode;
+    private LinearLayout qualityRow1, qualityRow2;
     private Button mode480;
     private Button mode720;
     private Button mode1080;
@@ -172,7 +175,7 @@ public class MainActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(22), dp(28), dp(22), dp(32));
+        root.setPadding(dp(18), dp(20), dp(18), dp(24));
         scroll.addView(root, new ScrollView.LayoutParams(
                 ScrollView.LayoutParams.MATCH_PARENT,
                 ScrollView.LayoutParams.WRAP_CONTENT));
@@ -189,8 +192,8 @@ public class MainActivity extends Activity {
         urlBox.setHint("Вставь ссылку");
         urlBox.setTextSize(16);
         urlBox.setSingleLine(false);
-        urlBox.setMinLines(2);
-        urlBox.setMaxLines(4);
+        urlBox.setMinLines(1);
+        urlBox.setMaxLines(2);
         urlBox.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         urlBox.setTextColor(TEXT);
         urlBox.setHintTextColor(MUTED);
@@ -198,7 +201,19 @@ public class MainActivity extends Activity {
         urlBox.setPadding(dp(14), dp(12), dp(14), dp(12));
         LinearLayout.LayoutParams urlLp = lp();
         urlLp.topMargin = dp(20);
-        root.addView(urlBox, urlLp);
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.addView(urlBox, new LinearLayout.LayoutParams(0, dp(52), 1f));
+        Button paste = utilityButton("Вставить");
+        paste.setOnClickListener(v -> {
+            android.content.ClipboardManager clipboard = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (clipboard != null && clipboard.hasPrimaryClip()) {
+                CharSequence value = clipboard.getPrimaryClip().getItemAt(0).coerceToText(this);
+                if (value != null) urlBox.setText(value);
+            }
+        });
+        inputRow.addView(paste, new LinearLayout.LayoutParams(dp(96), dp(52)));
+        root.addView(inputRow, urlLp);
 
         recommendation = text("Видео · обычно удобно 720P", 13, MUTED, false);
         LinearLayout.LayoutParams recLp = lp();
@@ -225,12 +240,31 @@ public class MainActivity extends Activity {
         mode1080 = makeModeButton("1080P", "1080");
         modeMp3 = makeModeButton("MP3 из видео", "mp3");
 
-        root.addView(mode240);
-        root.addView(mode480);
-        root.addView(mode720);
-        root.addView(mode1080);
-        root.addView(modeMp3);
-        root.addView(makeModeButton("Фото / карусель", "images"));
+        selectedMode = getSharedPreferences("hvati_prefs", MODE_PRIVATE).getString("selected_mode", "720");
+        LinearLayout types = new LinearLayout(this);
+        types.setOrientation(LinearLayout.HORIZONTAL);
+        Button videoType = utilityButton("Видео");
+        videoType.setOnClickListener(v -> selectMode("720"));
+        imageMode = makeModeButton("Фото", "images");
+        types.addView(videoType, thirdLp(false, false));
+        types.addView(modeMp3, thirdLp(true, false));
+        types.addView(imageMode, thirdLp(true, true));
+        root.addView(types, lp());
+        qualityRow1 = new LinearLayout(this);
+        qualityRow1.addView(mode240, halfLp(false));
+        qualityRow1.addView(mode480, halfLp(true));
+        root.addView(qualityRow1, lp());
+        qualityRow2 = new LinearLayout(this);
+        qualityRow2.addView(mode720, halfLp(false));
+        qualityRow2.addView(mode1080, halfLp(true));
+        root.addView(qualityRow2, lp());
+        Button download = utilityButton("Скачать");
+        download.setBackgroundColor(Color.rgb(133,210,199));
+        download.setTextColor(Color.rgb(16,35,33));
+        download.setOnClickListener(v -> enqueue(selectedMode));
+        root.addView(download, new LinearLayout.LayoutParams(-1, dp(56)));
+        selectMode(selectedMode);
+        root.addView(text("Файлы сохраняются в память телефона", 12, MUTED, false));
 
         LinearLayout utilities = new LinearLayout(this);
         utilities.setOrientation(LinearLayout.HORIZONTAL);
@@ -239,12 +273,12 @@ public class MainActivity extends Activity {
         root.addView(utilities, utilitiesLp);
 
         Button folder = utilityButton("Загрузки");
-        folder.setOnClickListener(v -> openDownloadsFolder());
+        folder.setOnClickListener(v -> { refreshHistory(); new AlertDialog.Builder(this).setTitle("Загрузки").setMessage("Недавние загрузки доступны ниже.").setPositiveButton("Открыть папку", (d,w) -> openDownloadsFolder()).setNegativeButton("Закрыть", null).show(); });
         LinearLayout.LayoutParams folderLp = new LinearLayout.LayoutParams(0, dp(52), 1f);
         folderLp.rightMargin = dp(4);
         utilities.addView(folder, folderLp);
 
-        Button abilities = utilityButton("Что я умею");
+        Button abilities = utilityButton("Помощь");
         abilities.setOnClickListener(v -> showCapabilities());
         LinearLayout.LayoutParams abilitiesLp = new LinearLayout.LayoutParams(0, dp(52), 1f);
         abilitiesLp.leftMargin = dp(4);
@@ -340,6 +374,19 @@ public class MainActivity extends Activity {
         setContentView(scroll);
     }
 
+    private void selectMode(String mode) {
+        selectedMode = mode;
+        getSharedPreferences("hvati_prefs", MODE_PRIVATE).edit().putString("selected_mode", mode).apply();
+        boolean video = !("mp3".equals(mode) || "images".equals(mode));
+        if (qualityRow1 != null) qualityRow1.setVisibility(video ? View.VISIBLE : View.GONE);
+        if (qualityRow2 != null) qualityRow2.setVisibility(video ? View.VISIBLE : View.GONE);
+        Button[] buttons = {mode240, mode480, mode720, mode1080, modeMp3, imageMode};
+        String[] ids = {"240","480","720","1080","mp3","images"};
+        for (int i=0;i<buttons.length;i++) if (buttons[i]!=null) {
+            buttons[i].setBackgroundColor(ids[i].equals(mode) ? Color.rgb(45,76,74) : BUTTON);
+        }
+    }
+
     private Button makeModeButton(String label, String mode) {
         Button b = new Button(this);
         b.setAllCaps(false);
@@ -347,7 +394,7 @@ public class MainActivity extends Activity {
         b.setTextSize(16);
         b.setTextColor(TEXT);
         b.setBackgroundColor(BUTTON);
-        b.setOnClickListener(v -> enqueue(mode));
+        b.setOnClickListener(v -> selectMode(mode));
         LinearLayout.LayoutParams p = lp();
         p.topMargin = dp(9);
         b.setLayoutParams(p);
@@ -410,7 +457,9 @@ public class MainActivity extends Activity {
         progressBar.setIndeterminate(false);
         percentText.setText("—");
         status.setText("Ошибка");
-        progressDetails.setText(message);
+        String rawError = message == null ? "" : message;
+        progressDetails.setText(rawError.contains("Requested format") ? "Нет подходящего формата. Попробуй другое качество." : rawError.contains("Unexpected response") ? "Сайт вернул неожиданный ответ. Проверь доступ через браузер и VPN." : rawError);
+        progressDetails.setOnLongClickListener(v -> { android.content.ClipboardManager c = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE); if(c!=null)c.setPrimaryClip(android.content.ClipData.newPlainText("Hvati error", rawError)); return true; });
         retryButton.setVisibility("Отменено".equals(message) ? View.GONE : View.VISIBLE);
     }
 
@@ -507,6 +556,10 @@ public class MainActivity extends Activity {
 
     private void updateRecommendation(String raw) {
         String lower = raw.toLowerCase(Locale.ROOT);
+        if (lower.contains("tiktok.com") || lower.contains("youtube.com") || lower.contains("youtu.be") || lower.contains("pinterest.") || lower.contains("pin.it") || lower.contains("instagram.com")) {
+            recommendation.setText("Если видео открывается через VPN, скачивай через него же. При раздельном туннелировании добавь Хвать в VPN.");
+            return;
+        }
         if (lower.contains("instagram.com/p/")
                 || lower.matches(".*\\.(jpg|jpeg|png|webp|gif|avif|heic)(\\?.*)?$")) {
             recommendation.setText("Похоже на фото или карусель · жми «Фото / карусель»");
@@ -517,7 +570,7 @@ public class MainActivity extends Activity {
                 || lower.contains("vk.ru/video")) {
             recommendation.setText("VK Video · включён быстрый режим по кускам");
         } else {
-            recommendation.setText("Видео · обычно удобно 720P");
+            recommendation.setText("Видео · YouTube, VK, TikTok, Pinterest и другие");
         }
     }
 
@@ -529,7 +582,7 @@ public class MainActivity extends Activity {
                 + "Умею делать MP3 из видео.\n\nКачество видео: 240P / 480P / 720P / 1080P. Размер рядом с качеством — примерный.\n\n"
                 + "Есть очередь, фоновые загрузки, повтор после обрыва, история и кнопки «Открыть / Поделиться / Папка».\n\n"
                 + "Важно: если сайт у тебя открывается только через VPN, не выключай VPN до конца загрузки. "
-                + "Особенно это касается YouTube, Instagram и других ограниченных сервисов.";
+                + "При раздельном туннелировании проверь, что Хвать включён в VPN. TikTok и Pinterest также поддерживаются в зависимости от доступности публикации.";
 
         new AlertDialog.Builder(this)
                 .setTitle("Что я умею")
