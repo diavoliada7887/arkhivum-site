@@ -202,21 +202,15 @@ def _base_opts(outtmpl, hook, is_youtube):
         "progress_hooks": [hook],
 
         # v0.8: large downloads should survive temporary network/server drops.
-        "retries": 6,
+        "retries": 15,
         "fragment_retries": 30,
         "extractor_retries": 5,
         "file_access_retries": 5,
-        "socket_timeout": 45,
-        "concurrent_fragment_downloads": 4,
+        "socket_timeout": 60,
+        "concurrent_fragment_downloads": 2,
         "buffersize": 1024 * 1024,
     }
 
-    if is_youtube:
-        opts["extractor_args"] = {
-            "youtube": {
-                "player_client": ["android"],
-            }
-        }
 
     return opts
 
@@ -297,7 +291,18 @@ def download(url, mode, root_dir, progress_path, cancel_path=None):
             "output_name": output_name,
         }, ensure_ascii=False)
 
-    if is_youtube:
+    # Select metadata first, then use the existing native FFmpeg merge path
+    # for sources with separate streams (including Pinterest).
+    meta_opts = _base_opts(os.path.join(outdir, "probe.%(ext)s"), lambda d: None, is_youtube)
+    meta_opts.update({"skip_download": True, "format": "best/bestvideo/bestaudio"})
+    if "tiktok.com/" in lower_url:
+        meta_opts["http_headers"] = {"Referer": "https://www.tiktok.com/"}
+    with YoutubeDL(meta_opts) as ydl:
+        meta = _extract_with_dns_fallback(ydl, url, progress_path, download=False)
+    formats = meta.get("formats") or []
+    separate = any(x.get("vcodec") not in (None, "none") and x.get("acodec") == "none" for x in formats) and any(x.get("vcodec") == "none" for x in formats)
+    muxed = any(x.get("vcodec") not in (None, "none") and x.get("acodec") not in (None, "none") for x in formats)
+    if is_youtube or (separate and not muxed):
         video_opts = _base_opts(
             os.path.join(outdir, "video.%(ext)s"),
             _hook(progress_path, "Скачиваю видео…", 0, 68, cancel_path),
@@ -348,6 +353,10 @@ def download(url, mode, root_dir, progress_path, cancel_path=None):
         False,
     )
     opts["format"] = fmt
+    if "tiktok.com/" in lower_url:
+        opts["http_headers"] = {"Referer": "https://www.tiktok.com/"}
+        opts["format"] = "best[vcodec^=h264]/best"
+        opts["format_sort"] = ["res:" + mode] if mode in ("240","480","720","1080") else ["res"]
     _apply_vk_http_tuning(opts, is_vk)
 
     with YoutubeDL(opts) as ydl:
