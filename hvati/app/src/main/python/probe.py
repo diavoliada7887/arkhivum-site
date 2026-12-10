@@ -82,8 +82,8 @@ def probe(url):
         "retries": 0,
         "extractor_retries": 0,
     }
-    if youtube:
-        opts["extractor_args"] = {"youtube": {"player_client": ["android"]}}
+    if "tiktok.com/" in url.lower():
+        opts["http_headers"] = {"Referer": "https://www.tiktok.com/"}
     try:
         with YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
