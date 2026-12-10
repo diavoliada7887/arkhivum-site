@@ -1,108 +1,25 @@
-import glob
+"""Resolve a link once and pass only the chosen streams to Android FFmpeg."""
+
 import hashlib
 import json
 import os
 import re
 import shutil
-import socket
 import time
 
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, sanitize_filename
-import requests
 
-from media_formats import YOUTUBE_AUDIO, video_format
-
-
-
-_ORIGINAL_GETADDRINFO = socket.getaddrinfo
-_DNS_OVERRIDES = {}
+from media_formats import choose, has_audio, host_matches, is_tiktok, positive, stream_size
+from probe import invalidate, load_metadata, source_options
 
 
-def _patched_getaddrinfo(host, port, *args, **kwargs):
-    key = str(host).lower()
-    ips = _DNS_OVERRIDES.get(key)
-    if ips:
-        results = []
-        for ip in ips:
-            try:
-                results.extend(_ORIGINAL_GETADDRINFO(ip, port, *args, **kwargs))
-            except OSError:
-                pass
-        if results:
-            return results
-    return _ORIGINAL_GETADDRINFO(host, port, *args, **kwargs)
-
-
-socket.getaddrinfo = _patched_getaddrinfo
-
-
-def _resolve_via_doh(host):
-    providers = (
-        ("https://cloudflare-dns.com/dns-query", {"name": host, "type": "A"}),
-        ("https://dns.google/resolve", {"name": host, "type": "A"}),
-    )
-
-    for endpoint, params in providers:
-        try:
-            response = requests.get(
-                endpoint,
-                params=params,
-                headers={"accept": "application/dns-json"},
-                timeout=10,
-            )
-            response.raise_for_status()
-            data = response.json()
-            ips = []
-            for answer in data.get("Answer") or []:
-                value = str(answer.get("data") or "").strip()
-                try:
-                    socket.inet_aton(value)
-                    ips.append(value)
-                except OSError:
-                    continue
-
-            if ips:
-                _DNS_OVERRIDES[host.lower()] = list(dict.fromkeys(ips))
-                return True
-        except Exception:
-            continue
-
-    return False
-
-
-def _dns_host_from_error(error):
-    message = str(error)
-    patterns = (
-        r"Failed to resolve ['\"]([^'\"]+)['\"]",
-        r"host=['\"]([^'\"]+)['\"]",
-    )
-    for pattern in patterns:
-        match = re.search(pattern, message, flags=re.I)
-        if match:
-            return match.group(1)
-    return None
-
-
-def _extract_with_dns_fallback(ydl, url, progress_path, download=True):
-    try:
-        return ydl.extract_info(url, download=download)
-    except DownloadError as error:
-        host = _dns_host_from_error(error)
-        if not host:
-            raise
-
-        _write_progress(progress_path, -1, "Переключаю DNS и продолжаю…")
-        if not _resolve_via_doh(host):
-            raise
-
-        time.sleep(0.4)
-        return ydl.extract_info(url, download=download)
-
-
-def _write_progress(path, percent, stage, downloaded=0, total=0, speed=0, eta=-1):
+def _write_progress(path, percent, stage, downloaded=0, total=0, speed=0, eta=-1, title="", quality=0):
     tmp = path + ".tmp"
-    line = f"{int(percent)}\t{stage}\t{int(downloaded or 0)}\t{int(total or 0)}\t{int(speed or 0)}\t{int(eta if eta is not None else -1)}"
+    safe_title = re.sub(r"[\t\r\n]+", " ", title).strip()
+    line = (f"{int(percent)}\t{stage}\t{int(downloaded or 0)}\t{int(total or 0)}"
+            f"\t{int(speed or 0)}\t{int(positive(eta)) if eta in (0, 0.0) or positive(eta) else -1}"
+            f"\t{safe_title}\t{int(quality or 0)}")
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(line)
     os.replace(tmp, path)
@@ -114,262 +31,190 @@ def _check_cancel(cancel_path):
 
 
 def _session_dir(root, url, mode):
-    os.makedirs(root, exist_ok=True)
+    # Stable directory for continuation. It is not pruned while another
+    # interrupted task may still reference its fragments.
     key = hashlib.sha256(f"{mode}|{url}".encode("utf-8")).hexdigest()[:18]
     current = os.path.join(root, key)
     os.makedirs(current, exist_ok=True)
-
-    cutoff = time.time() - 24 * 60 * 60
-    try:
-        for name in os.listdir(root):
-            path = os.path.join(root, name)
-            if path == current or not os.path.isdir(path):
-                continue
-            try:
-                if os.path.getmtime(path) < cutoff:
-                    shutil.rmtree(path, ignore_errors=True)
-            except OSError:
-                pass
-    except OSError:
-        pass
-
     return current
 
 
-def _hook(progress_path, stage, start_percent, end_percent, cancel_path=None):
+def _hook(progress_path, state, cancel_path=None):
     last_update = [0.0]
+    last_stage = [None]
 
     def hook(d):
         _check_cancel(cancel_path)
         now = time.monotonic()
         status = d.get("status")
+        stage = state["stage"]
+        downloaded = positive(d.get("downloaded_bytes"))
+        total = positive(d.get("total_bytes")) or positive(d.get("total_bytes_estimate"))
 
         if status == "downloading":
-            if now - last_update[0] < 0.15:
+            if last_stage[0] == stage and now - last_update[0] < 0.15:
                 return
+            last_stage[0] = stage
             last_update[0] = now
-
-            downloaded = d.get("downloaded_bytes") or 0
-            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-            speed = d.get("speed") or 0
-            eta = d.get("eta")
-            percent = -1
-
-            if total > 0:
-                ratio = min(1.0, max(0.0, downloaded / total))
-                percent = start_percent + int((end_percent - start_percent) * ratio)
-            else:
-                frag_i = d.get("fragment_index") or 0
-                frag_n = d.get("fragment_count") or 0
-                if frag_n > 0:
-                    ratio = min(1.0, max(0.0, frag_i / frag_n))
-                    percent = start_percent + int((end_percent - start_percent) * ratio)
-
-            _write_progress(
-                progress_path,
-                percent,
-                stage,
-                downloaded,
-                total,
-                speed,
-                eta if eta is not None else -1,
-            )
+            percent = min(99, int(downloaded / total * 100)) if total else -1
+            _write_progress(progress_path, percent, stage, downloaded, total,
+                            positive(d.get("speed")), d.get("eta"),
+                            state["title"], state["quality"])
 
         elif status == "finished":
-            _write_progress(
-                progress_path,
-                end_percent,
-                stage,
-                d.get("downloaded_bytes") or 0,
-                d.get("total_bytes") or d.get("total_bytes_estimate") or 0,
-                0,
-                0,
-            )
+            # 100% is reserved for Java after verification and publication.
+            _write_progress(progress_path, 99 if total else -1, stage, downloaded,
+                            total, 0, 0, state["title"], state["quality"])
 
     return hook
 
 
-def _base_opts(outtmpl, hook, is_youtube):
+def _base_opts(outtmpl, hook, url, cancel_path):
+    def retry_delay(attempt):
+        _check_cancel(cancel_path)
+        # Keep retry waits interruptible; preserve aggressive retry counts for
+        # long fragmented/CDN downloads.
+        for _ in range(min(attempt, 8)):
+            _check_cancel(cancel_path)
+            time.sleep(0.125)
+        return 0
+
     opts = {
         "outtmpl": outtmpl,
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
+        "noprogress": True,
         "overwrites": False,
         "continuedl": True,
         "nopart": False,
         "restrictfilenames": False,
+        "check_formats": False,
+        "cachedir": False,
+        "format": "best/bestvideo/bestaudio",
         "progress_hooks": [hook],
-
-        # v0.8: large downloads should survive temporary network/server drops.
+        "playlistend": 1,
+        "extract_flat": "in_playlist",
         "retries": 15,
         "fragment_retries": 30,
-        "extractor_retries": 5,
+        "extractor_retries": 3,
         "file_access_retries": 5,
-        "socket_timeout": 60,
+        "socket_timeout": 20,
         "concurrent_fragment_downloads": 2,
         "buffersize": 1024 * 1024,
+        "skip_unavailable_fragments": False,
+        "retry_sleep_functions": dict.fromkeys(("http", "fragment", "extractor", "file_access"), retry_delay),
+        **source_options(url),
     }
-
-
+    # Keep the existing VK chunk sizing, without applying it to every site.
+    if host_matches(url, "vk.com", "vk.ru", "vkvideo.ru", "vk.cc"):
+        opts["http_chunk_size"] = 8 * 1024 * 1024
+        opts["socket_timeout"] = 60
     return opts
 
 
-def _apply_vk_http_tuning(opts, is_vk):
-    if not is_vk:
-        return
+def _target(outdir, stream, role, name):
+    key = hashlib.sha256(
+        f"{role}|{stream.get('format_id')}|{stream.get('ext')}|{stream.get('vcodec')}|{stream.get('acodec')}"
+        .encode("utf-8")
+    ).hexdigest()[:12]
+    folder = os.path.join(outdir, key)
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, name)
 
-    # VK/CDN often gives an initial burst and then throttles one long HTTP
-    # connection. yt-dlp's native chunked HTTP downloader re-opens bounded
-    # Range requests, which is specifically intended for server-side throttling.
-    opts["http_chunk_size"] = 8 * 1024 * 1024
+
+def _validated_track(ydl, meta, stream, path, progress_path, state, cancel_path):
+    _check_cancel(cancel_path)
+    exact = int(positive(stream.get("filesize")))
+    if os.path.isfile(path):
+        size = os.path.getsize(path)
+        if size > 0 and (not exact or exact == size):
+            return path
+        os.remove(path)
+    existing = os.path.getsize(path + ".part") if os.path.isfile(path + ".part") else 0
+    expected = stream_size(stream, meta.get("duration"))
+    if expected and shutil.disk_usage(os.path.dirname(path)).free < max(0, expected - existing):
+        raise RuntimeError("INSUFFICIENT_SPACE")
+    _write_progress(progress_path, -1, state["stage"], existing, 0, 0, -1,
+                    state["title"], state["quality"])
+    # The application pins yt-dlp. Its native downloader keeps Range/HLS
+    # continuation and avoids resolving the webpage again for each stream.
+    info = {**meta, **stream}
+    for key in ("requested_formats", "requested_downloads", "filepath", "_filename"):
+        info.pop(key, None)
+    if stream.get("cookies"):
+        # Load only domain-scoped cookies from the extractor, never export them.
+        info["http_headers"] = ydl._calc_headers(info, load_cookies=True)
+    success, _ = ydl.dl(path, info)
+    _check_cancel(cancel_path)
+    if not success or not os.path.isfile(path) or not os.path.getsize(path):
+        raise RuntimeError("Не нашёл завершённый медиафайл")
+    if exact and os.path.getsize(path) != exact:
+        os.remove(path)
+        raise RuntimeError("Не совпал размер скачанного файла")
+    return path
 
 
-def _existing_file(prepared, pattern):
-    if prepared and os.path.exists(prepared):
-        return prepared
+def _name(value, fallback):
+    return sanitize_filename(str(value or fallback), restricted=False)[:80].strip() or fallback
 
-    files = [
-        p for p in glob.glob(pattern)
-        if os.path.isfile(p) and not p.endswith((".part", ".ytdl"))
-    ]
-    if not files:
-        return None
 
-    files.sort(key=os.path.getmtime, reverse=True)
-    return files[0]
+def _extension(stream, fallback):
+    ext = str(stream.get("ext") or "").lower()
+    return ext if re.fullmatch(r"[a-z0-9]{1,8}", ext) else fallback
 
 
 def download(url, mode, root_dir, progress_path, cancel_path=None):
+    _check_cancel(cancel_path)
     outdir = _session_dir(root_dir, url, mode)
+    _write_progress(progress_path, -1, "Получаю данные…")
+    state = {"stage": "", "title": "", "quality": 0}
+    opts = _base_opts(os.path.join(outdir, "probe.%(ext)s"),
+                      _hook(progress_path, state, cancel_path), url, cancel_path)
+    timings = {}
 
-    try:
-        os.remove(progress_path)
-    except OSError:
-        pass
-
-    _write_progress(progress_path, 0, "Получаю данные…")
-
-    lower_url = url.lower()
-    is_youtube = any(host in lower_url for host in (
-        "youtube.com/",
-        "youtu.be/",
-        "youtube-nocookie.com/",
-    ))
-    is_vk = any(host in lower_url for host in (
-        "vk.com/",
-        "vk.ru/",
-        "vkvideo.ru/",
-        "vk.cc/",
-    ))
-
-    if mode == "mp3":
-        opts = _base_opts(
-            os.path.join(outdir, "audio.%(ext)s"),
-            _hook(progress_path, "Скачиваю аудио…", 0, 92, cancel_path),
-            is_youtube,
-        )
-        opts["format"] = "bestaudio/best"
-        _apply_vk_http_tuning(opts, is_vk)
-
-        with YoutubeDL(opts) as ydl:
-            info = _extract_with_dns_fallback(ydl, url, progress_path, download=True)
-            prepared = ydl.prepare_filename(info)
-
-        source = _existing_file(prepared, os.path.join(outdir, "audio.*"))
-        if not source:
-            raise RuntimeError("Не нашёл скачанный аудиофайл")
-
-        title = sanitize_filename(info.get("title") or "audio", restricted=False)[:80]
-        media_id = info.get("id") or "download"
-        output_name = f"{title} [{media_id}].mp3"
-
-        _write_progress(progress_path, 94, "Конвертирую в MP3…")
-        return json.dumps({
-            "kind": "mp3",
-            "source": source,
-            "output_name": output_name,
-        }, ensure_ascii=False)
-
-    # Select metadata first, then use the existing native FFmpeg merge path
-    # for sources with separate streams (including Pinterest).
-    meta_opts = _base_opts(os.path.join(outdir, "probe.%(ext)s"), lambda d: None, is_youtube)
-    meta_opts.update({"skip_download": True, "format": "best/bestvideo/bestaudio"})
-    if "tiktok.com/" in lower_url:
-        meta_opts["http_headers"] = {"Referer": "https://www.tiktok.com/"}
-    with YoutubeDL(meta_opts) as ydl:
-        meta = _extract_with_dns_fallback(ydl, url, progress_path, download=False)
-    formats = meta.get("formats") or []
-    separate = any(x.get("vcodec") not in (None, "none") and x.get("acodec") == "none" for x in formats) and any(x.get("vcodec") == "none" for x in formats)
-    muxed = any(x.get("vcodec") not in (None, "none") and x.get("acodec") not in (None, "none") for x in formats)
-    if is_youtube or (separate and not muxed):
-        video_opts = _base_opts(
-            os.path.join(outdir, "video.%(ext)s"),
-            _hook(progress_path, "Скачиваю видео…", 0, 68, cancel_path),
-            True,
-        )
-        video_opts["format"] = video_format(mode, True)
-
-        with YoutubeDL(video_opts) as ydl:
-            video_info = _extract_with_dns_fallback(ydl, url, progress_path, download=True)
-            video_prepared = ydl.prepare_filename(video_info)
-
-        video_path = _existing_file(video_prepared, os.path.join(outdir, "video.*"))
-        if not video_path:
-            raise RuntimeError("Не нашёл видеопоток")
-
-        audio_opts = _base_opts(
-            os.path.join(outdir, "audio.%(ext)s"),
-            _hook(progress_path, "Скачиваю звук…", 68, 94, cancel_path),
-            True,
-        )
-        audio_opts["format"] = YOUTUBE_AUDIO
-
-        with YoutubeDL(audio_opts) as ydl:
-            audio_info = _extract_with_dns_fallback(ydl, url, progress_path, download=True)
-            audio_prepared = ydl.prepare_filename(audio_info)
-
-        audio_path = _existing_file(audio_prepared, os.path.join(outdir, "audio.*"))
-        if not audio_path:
-            raise RuntimeError("Не нашёл аудиопоток")
-
-        title = sanitize_filename(video_info.get("title") or "video", restricted=False)[:80]
-        video_id = video_info.get("id") or "download"
-        output_name = f"{title} [{video_id}].mp4"
-
-        _write_progress(progress_path, 95, "Склеиваю видео и звук…")
-        return json.dumps({
-            "kind": "merge",
-            "video": video_path,
-            "audio": audio_path,
-            "output_name": output_name,
-        }, ensure_ascii=False)
-
-    fmt = video_format(mode, False)
-
-    opts = _base_opts(
-        os.path.join(outdir, "%(title).80s [%(id)s].%(ext)s"),
-        _hook(progress_path, "Скачиваю…", 0, 95, cancel_path),
-        False,
-    )
-    opts["format"] = fmt
-    if "tiktok.com/" in lower_url:
-        opts["http_headers"] = {"Referer": "https://www.tiktok.com/"}
-        opts["format"] = "best[vcodec^=h264]/best"
-        opts["format_sort"] = ["res:" + mode] if mode in ("240","480","720","1080") else ["res"]
-    _apply_vk_http_tuning(opts, is_vk)
+    def timed(stage, operation):
+        before = time.monotonic()
+        try:
+            return operation()
+        finally:
+            timings[stage] = int((time.monotonic() - before) * 1000)
 
     with YoutubeDL(opts) as ydl:
-        info = _extract_with_dns_fallback(ydl, url, progress_path, download=True)
-        prepared = ydl.prepare_filename(info)
-
-    source = _existing_file(prepared, os.path.join(outdir, "*"))
-    if not source:
-        raise RuntimeError("yt-dlp закончил работу, но файл не найден")
-
-    _write_progress(progress_path, 97, "Сохраняю в Downloads…")
-    return json.dumps({
-        "kind": "single",
-        "source": source,
-        "output_name": os.path.basename(source),
-    }, ensure_ascii=False)
+        meta = timed("metadata", lambda: load_metadata(url, lambda: ydl.extract_info(url, download=False),
+                             lambda: _check_cancel(cancel_path)))
+        _check_cancel(cancel_path)
+        choice = timed("format_selection", lambda: choose(meta, mode, tiktok=is_tiktok(url)))
+        if not choice:
+            raise RuntimeError("Нет подходящего формата для выбранного качества")
+        first, second, actual = choice
+        title = _name(meta.get("title"), "media")
+        media_id = _name(meta.get("id"), "download")[:45]
+        name = f"{title} [{media_id}]"
+        state.update(title=title, quality=actual)
+        duration = positive(meta.get("duration"))
+        fields = {"title": title, "actual_quality": actual, "duration": duration,
+                  "has_audio": has_audio(first) or bool(second), "timings_ms": timings}
+        is_mp3 = mode == "mp3"
+        role = "audio" if is_mp3 else ("video" if second else "single")
+        state["stage"] = "Скачиваю аудио…" if is_mp3 else ("Скачиваю видео…" if second else "Скачиваю…")
+        first_ext = _extension(first, "m4a" if is_mp3 else "mp4")
+        first_path = _target(outdir, first, role, f"{name}.{first_ext}")
+        try:
+            timed(role, lambda: _validated_track(ydl, meta, first, first_path, progress_path, state, cancel_path))
+            if second:
+                state["stage"] = "Скачиваю звук…"
+                second_path = _target(outdir, second, "audio", f"{name}.{_extension(second, 'm4a')}")
+                timed("audio", lambda: _validated_track(ydl, meta, second, second_path, progress_path, state, cancel_path))
+        except (DownloadError, OSError):
+            # A signed CDN URL may expire earlier than its nominal cache TTL.
+            # Don't blindly retry a server refusal; a user retry resolves anew.
+            invalidate(url)
+            raise
+        if second:
+            return json.dumps({**fields, "kind": "merge", "video": first_path,
+                               "audio": second_path, "output_name": f"{name}.mp4"}, ensure_ascii=False)
+        return json.dumps({**fields, "kind": "mp3" if is_mp3 else "single",
+                           "source": first_path,
+                           "output_name": f"{name}.mp3" if is_mp3 else os.path.basename(first_path)},
+                          ensure_ascii=False)

@@ -12,17 +12,20 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Environment;
 import android.os.IBinder;
 import android.os.StatFs;
+import android.os.PowerManager;
+import android.os.Handler;
+import android.os.Looper;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
 import android.provider.MediaStore;
 
 import com.arthenica.ffmpegkit.FFmpegKit;
 import com.arthenica.ffmpegkit.FFmpegSession;
 import com.arthenica.ffmpegkit.ReturnCode;
-import com.chaquo.python.PyObject;
-import com.chaquo.python.Python;
-import com.chaquo.python.android.AndroidPlatform;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -35,11 +38,17 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Iterator;
+import java.util.Arrays;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 
 public class DownloadService extends Service {
 
@@ -68,7 +77,17 @@ public class DownloadService extends Service {
     private static final int FOREGROUND_ID = 4100;
     private static final String PREFS = "hvati_prefs";
     private static final String PREF_HISTORY = "history_json";
-    private static final long STALE_MS = 24L * 60L * 60L * 1000L;
+    private static final String PREF_QUEUE = "download_queue_v1";
+    private static final String PREF_STATS = "download_stats_json";
+    private static volatile DownloadService activeService;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final ArrayList<Task> paused = new ArrayList<>();
+    private boolean destroyed;
+    private int latestStartId;
+
+    private static final class TaskCancelled extends Exception {
+        TaskCancelled() { super("CANCELLED_BY_USER"); }
+    }
 
     private final ArrayDeque<Task> queue = new ArrayDeque<>();
     private final Object queueLock = new Object();
@@ -80,6 +99,10 @@ public class DownloadService extends Service {
         final String url;
         final String mode;
         volatile File cancelFile;
+        volatile long ffmpegSessionId = -1;
+        volatile boolean cancelled;
+        volatile boolean interrupted;
+        volatile boolean finished;
 
         Task(String id, String url, String mode) {
             this.id = id;
@@ -92,61 +115,126 @@ public class DownloadService extends Service {
     public void onCreate() {
         super.onCreate();
         createNotificationChannel();
-        cleanupOldSessions(new File(getCacheDir(), "yt_downloads"));
+        recoverPendingMedia();
+        synchronized (queueLock) {
+            for (Task task : readSavedQueue(this)) paused.add(task);
+            // Do not automatically start interrupted work after a restart.
+            persistQueueLocked();
+        }
+        activeService = this;
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        latestStartId = startId;
         if (intent == null) return START_NOT_STICKY;
         String action = intent.getAction();
-
         if (ACTION_CANCEL.equals(action)) {
             cancelTask(intent.getStringExtra(EXTRA_TASK_ID));
+            synchronized (queueLock) {
+                if (worker == null && queue.isEmpty()) stopSelf(startId);
+            }
             return START_NOT_STICKY;
         }
-
-        if (ACTION_ENQUEUE.equals(action) || ACTION_RETRY.equals(action)) {
-            String url = intent.getStringExtra(EXTRA_URL);
-            String mode = intent.getStringExtra(EXTRA_MODE);
-            if (url == null || mode == null) return START_NOT_STICKY;
-
-            String id = intent.getStringExtra(EXTRA_TASK_ID);
-            if (id == null || id.isEmpty()) id = UUID.randomUUID().toString();
-            Task task = new Task(id, url, mode);
-
-            synchronized (queueLock) {
-                queue.offer(task);
-                try {
-                    ensureForeground(
-                            "Подготовка загрузки…",
-                            queue.size() + (currentTask == null ? 0 : 1),
-                            -1
-                    );
-                } catch (Throwable e) {
-                    queue.remove(task);
-                    Intent error = new Intent(EVENT_ERROR);
-                    error.setPackage(getPackageName());
-                    error.putExtra(EXTRA_URL, task.url);
-                    error.putExtra(EXTRA_MODE, task.mode);
-                    error.putExtra(
-                            EXTRA_MESSAGE,
-                            "Не удалось запустить фоновую загрузку: "
-                                    + e.getClass().getSimpleName()
-                    );
-                    sendBroadcast(error);
-                    stopSelf();
-                    return START_NOT_STICKY;
-                }
-
-                if (worker == null || !worker.isAlive()) {
-                    worker = new Thread(this::processQueue, "hvati-download-worker");
-                    worker.start();
+        if (!ACTION_ENQUEUE.equals(action) && !ACTION_RETRY.equals(action)) return START_NOT_STICKY;
+        String url = intent.getStringExtra(EXTRA_URL);
+        String mode = intent.getStringExtra(EXTRA_MODE);
+        String id = intent.getStringExtra(EXTRA_TASK_ID);
+        synchronized (queueLock) {
+            Task resume = null;
+            for (Task task : paused) {
+                if (task.id.equals(id) || (task.url.equals(url) && task.mode.equals(mode))) {
+                    resume = task;
+                    break;
                 }
             }
-            broadcastQueue();
+            if (resume != null) {
+                url = resume.url;
+                mode = resume.mode;
+            }
+            if (url == null || mode == null) { stopSelf(startId); return START_NOT_STICKY; }
+            Task task = resume == null ? new Task(UUID.randomUUID().toString(), url, mode)
+                    : new Task(resume.id, url, mode);
+            boolean duplicate = sameRequest(currentTask, task);
+            for (Task queued : queue) duplicate |= sameRequest(queued, task);
+            if (!duplicate) {
+                paused.remove(resume);
+                queue.offer(task);
+                persistQueueLocked();
+            }
+            try {
+                // startForegroundService must be answered even on a duplicate enqueue.
+                ensureForeground(duplicate ? "Загрузка уже начата" : "Подготовка загрузки…",
+                        queueSizeIncludingCurrent(), -1);
+            } catch (RuntimeException e) {
+                if (!duplicate) {
+                    queue.remove(task);
+                    paused.add(task);
+                    persistQueueLocked();
+                }
+                publishError(task, "Android не дал запустить фоновую загрузку");
+                if (worker == null) stopSelf(startId);
+                return START_NOT_STICKY;
+            }
+            if (worker == null) {
+                worker = new Thread(this::processQueue, "hvati-download-worker");
+                worker.start();
+            }
         }
-
+        broadcastQueue();
         return START_NOT_STICKY;
+    }
+
+    private static boolean sameRequest(Task a, Task b) {
+        return a != null && a.url.equals(b.url) && a.mode.equals(b.mode);
+    }
+
+    public static void resume(Context context, String id) {
+        Intent intent = new Intent(context, DownloadService.class).setAction(ACTION_RETRY)
+                .putExtra(EXTRA_TASK_ID, id);
+        try {
+            context.startForegroundService(intent);
+        } catch (RuntimeException ignored) {
+            refreshQueue(context);
+        }
+    }
+
+    public static void refreshQueue(Context context) {
+        DownloadService service = activeService;
+        if (service != null) {
+            service.broadcastQueue();
+        } else {
+            JSONArray rows = new JSONArray();
+            for (Task t : readSavedQueue(context)) {
+                try { rows.put(taskJson(t, "paused")); } catch (Exception ignored) {}
+            }
+            Intent intent = new Intent(EVENT_QUEUE).setPackage(context.getPackageName())
+                    .putExtra(EXTRA_QUEUE_JSON, rows.toString());
+            context.sendBroadcast(intent);
+        }
+    }
+
+    private static List<Task> readSavedQueue(Context context) {
+        List<Task> rows = new ArrayList<>();
+        try {
+            JSONArray items = new JSONArray(context.getSharedPreferences(PREFS, MODE_PRIVATE)
+                    .getString(PREF_QUEUE, "[]"));
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject row = items.getJSONObject(i);
+                rows.add(new Task(row.getString("id"), row.getString("url"), row.getString("mode")));
+            }
+        } catch (Exception ignored) {}
+        return rows;
+    }
+
+    private void persistQueueLocked() {
+        JSONArray rows = new JSONArray();
+        try {
+            if (currentTask != null && !currentTask.cancelled && !currentTask.finished && !paused.contains(currentTask)) rows.put(taskJson(currentTask, "current"));
+            for (Task task : queue) rows.put(taskJson(task, "queued"));
+            for (Task task : paused) rows.put(taskJson(task, "paused"));
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_QUEUE, rows.toString()).commit();
+        } catch (Exception ignored) {}
     }
 
     public static void enqueue(Context context, String url, String mode) {
@@ -179,77 +267,140 @@ public class DownloadService extends Service {
 
     private void cancelTask(String id) {
         if (id == null) return;
-
-        Task current = currentTask;
-        if (current != null && id.equals(current.id)) {
-            File marker = current.cancelFile;
-            if (marker != null) {
-                try {
-                    File parent = marker.getParentFile();
-                    if (parent != null) parent.mkdirs();
-                    marker.createNewFile();
-                } catch (Exception ignored) {
-                }
-            }
-            return;
-        }
-
+        Task current;
         synchronized (queueLock) {
-            Iterator<Task> iterator = queue.iterator();
-            while (iterator.hasNext()) {
-                if (id.equals(iterator.next().id)) {
-                    iterator.remove();
-                    break;
+            current = currentTask;
+            if (current != null && id.equals(current.id)) {
+                if (current.finished) return;
+                current.cancelled = true;
+            } else {
+                queue.removeIf(task -> id.equals(task.id));
+                for (int i = 0; i < paused.size(); i++) {
+                    if (id.equals(paused.get(i).id)) {
+                        Task removed = paused.remove(i);
+                        if (!sameRequest(currentTask, removed)) deleteResumeFiles(removed);
+                        break;
+                    }
                 }
+                current = null;
             }
+            persistQueueLocked();
+        }
+        if (current != null) {
+            signalStop(current);
+            publishProgress(current, -1, "Отмена…", "");
         }
         broadcastQueue();
+    }
+
+    private void deleteResumeFiles(Task task) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest((task.mode + "|" + task.url).getBytes(StandardCharsets.UTF_8));
+            StringBuilder id = new StringBuilder(18);
+            for (int i = 0; i < 9; i++) id.append(String.format(Locale.ROOT, "%02x", digest[i] & 255));
+            File downloadRoot = new File(getNoBackupFilesDir(), "downloads");
+            File original = new File(downloadRoot, id.toString());
+            File trash = new File(downloadRoot, "purge-" + UUID.randomUUID());
+            if (original.renameTo(trash)) new Thread(() -> deleteRecursively(trash), "hvati-purge").start();
+        } catch (Exception ignored) {}
+    }
+
+    private void signalStop(Task task) {
+        synchronized (task) {
+            if (task.cancelFile != null) {
+                try { task.cancelFile.createNewFile(); } catch (Exception ignored) {}
+            }
+            if (task.ffmpegSessionId >= 0) FFmpegKit.cancel(task.ffmpegSessionId);
+        }
+    }
+
+    private static void checkCancellation(Task task) throws TaskCancelled {
+        if (task.cancelled || task.interrupted) throw new TaskCancelled();
+    }
+
+    @Override public void onTimeout(int startId, int foregroundServiceType) {
+        pauseForShutdown();
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+    }
+
+    @Override public void onDestroy() {
+        if (activeService == this) activeService = null;
+        pauseForShutdown();
+        super.onDestroy();
+    }
+
+    private void pauseForShutdown() {
+        Task running;
+        synchronized (queueLock) {
+            destroyed = true;
+            running = currentTask;
+            if (running != null) running.interrupted = true;
+            persistQueueLocked();
+        }
+        if (running != null) signalStop(running);
     }
 
     private void processQueue() {
         while (true) {
             Task task;
             synchronized (queueLock) {
+                if (destroyed) { worker = null; return; }
                 task = queue.poll();
                 currentTask = task;
+                persistQueueLocked();
+                if (task == null) {
+                    worker = null;
+                    main.post(() -> {
+                        synchronized (queueLock) {
+                            if (worker != null || destroyed) return;
+                            stopForeground(STOP_FOREGROUND_REMOVE);
+                            stopSelf(latestStartId);
+                        }
+                    });
+                    return;
+                }
             }
-
-            if (task == null) {
-                currentTask = null;
-                broadcastQueue();
-                stopForeground(STOP_FOREGROUND_REMOVE);
-                stopSelf();
-                return;
-            }
-
             broadcastQueue();
             processTask(task);
-            currentTask = null;
+            synchronized (queueLock) {
+                if (destroyed) { worker = null; return; }
+                currentTask = null;
+                persistQueueLocked();
+            }
             broadcastQueue();
         }
     }
 
     private void processTask(Task task) {
-        File root = new File(getCacheDir(), "yt_downloads");
+        File legacy = new File(getCacheDir(), "yt_downloads");
+        File root = new File(getNoBackupFilesDir(), "downloads");
+        if (!root.exists() && legacy.isDirectory()) legacy.renameTo(root);
         root.mkdirs();
 
         File progressFile = new File(getCacheDir(), "progress_" + task.id + ".txt");
         File cancelFile = new File(getCacheDir(), "cancel_" + task.id);
-        task.cancelFile = cancelFile;
+        synchronized (task) {
+            cancelFile.delete();
+            task.cancelFile = cancelFile;
+        }
+        progressFile.delete();
 
-        if (cancelFile.exists()) cancelFile.delete();
-        if (progressFile.exists()) progressFile.delete();
-
+        PowerManager.WakeLock wakeLock = null;
+        ArrayList<Uri> savedUris = new ArrayList<>();
+        boolean committed = false;
         try {
-            ensureEnoughSpace();
-
-            // The optional metadata worker may initialize Python concurrently.
-            // Keep this inside the download worker, after foreground promotion.
-            synchronized (Python.class) {
-                if (!Python.isStarted()) {
-                    Python.start(new AndroidPlatform(getApplicationContext()));
-                }
+            checkCancellation(task);
+            PowerManager power = getSystemService(PowerManager.class);
+            if (power != null) {
+                wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "hvati:active-download");
+                wakeLock.setReferenceCounted(false);
+                // Safety cap exceeds the Android 15 dataSync FGS budget.
+                wakeLock.acquire(TimeUnit.HOURS.toMillis(6));
             }
+            publishProgress(task, -1, "Получаю данные…", "");
+            ensureSpace(root, 120L * 1024L * 1024L);
 
             AtomicBoolean monitorRunning = new AtomicBoolean(true);
             Thread monitor = new Thread(
@@ -259,31 +410,18 @@ public class DownloadService extends Service {
             monitor.start();
 
             JSONObject json;
+            long extractStarted = android.os.SystemClock.elapsedRealtime();
             try {
-                Python py = Python.getInstance();
-                PyObject result;
-
-                if ("images".equals(task.mode)) {
-                    result = py.getModule("image_downloader").callAttr(
-                            "download_images",
-                            task.url,
-                            root.getAbsolutePath(),
-                            progressFile.getAbsolutePath(),
-                            cancelFile.getAbsolutePath()
-                    );
-                } else {
-                    result = py.getModule("downloader").callAttr(
-                            "download",
-                            task.url,
-                            task.mode,
-                            root.getAbsolutePath(),
-                            progressFile.getAbsolutePath(),
-                            cancelFile.getAbsolutePath()
-                    );
-                }
-
-                json = new JSONObject(result.toJava(String.class));
+                Bundle data = new Bundle();
+                data.putString("url", task.url);
+                data.putString("mode", task.mode);
+                data.putString("root", root.getAbsolutePath());
+                data.putString("progress", progressFile.getAbsolutePath());
+                data.putString("cancel", cancelFile.getAbsolutePath());
+                json = new JSONObject(PythonEngineClient.invoke(getApplicationContext(), "download",
+                        task.id, data, () -> task.cancelled || task.interrupted));
             } finally {
+                logStage("extract_download", android.os.SystemClock.elapsedRealtime() - extractStarted, 0);
                 monitorRunning.set(false);
                 try {
                     monitor.join(1000);
@@ -291,13 +429,15 @@ public class DownloadService extends Service {
                 }
             }
 
-            if (cancelFile.exists()) {
-                publishCancelled(task);
-                return;
-            }
-
+            checkCancellation(task);
             String kind = json.getString("kind");
-            ArrayList<Uri> savedUris = new ArrayList<>();
+            JSONObject times = json.optJSONObject("timings_ms");
+            if (times != null) {
+                for (String phase : Arrays.asList("metadata", "format_selection", "single", "video", "audio")) {
+                    if (times.has(phase)) logStage(phase, times.optLong(phase), 0);
+                }
+            }
+            long savedBytes = 0;
             ArrayList<String> savedNames = new ArrayList<>();
             String mime = "application/octet-stream";
             File cleanupAnchor = null;
@@ -318,7 +458,10 @@ public class DownloadService extends Service {
                             (i + 1) + " / " + files.length()
                     );
 
-                    Uri uri = saveToDownloads(source);
+                    if (mimeForName(source.getName()).startsWith("video/")) requireTracks(source, true, false);
+                    if (!source.isFile() || source.length() == 0) throw new IllegalStateException("Ошибка проверки медиа");
+                    Uri uri = saveToDownloads(task, source);
+                    savedBytes += source.length();
                     savedUris.add(uri);
                     savedNames.add(source.getName());
                 }
@@ -332,18 +475,16 @@ public class DownloadService extends Service {
                 if ("mp3".equals(kind)) {
                     File source = new File(json.getString("source"));
                     cleanupAnchor = source;
-                    publishProgress(task, 94, "Конвертирую в MP3…", source.getName());
-                    output = convertToMp3(source, source.getParentFile(), outputName);
+                    output = convertToMp3(task, source, processingDirectory(root, source), outputName);
 
                 } else if ("merge".equals(kind)) {
                     File video = new File(json.getString("video"));
                     File audio = new File(json.getString("audio"));
                     cleanupAnchor = video;
-                    publishProgress(task, 95, "Склеиваю видео и звук…", "");
                     output = mergeVideoAudio(
-                            video,
+                            task, video,
                             audio,
-                            video.getParentFile(),
+                            processingDirectory(root, video),
                             outputName
                     );
 
@@ -352,9 +493,11 @@ public class DownloadService extends Service {
                     cleanupAnchor = output;
                 }
 
-                publishProgress(task, 98, "Сохраняю в Downloads…", output.getName());
-
-                Uri uri = saveToDownloads(output);
+                checkCancellation(task);
+                requireTracks(output, !"mp3".equals(kind), "merge".equals(kind) || "mp3".equals(kind)
+                        || json.optBoolean("has_audio", false));
+                Uri uri = saveToDownloads(task, output);
+                savedBytes += output.length();
                 savedUris.add(uri);
                 savedNames.add(output.getName());
                 mime = mimeForName(output.getName());
@@ -364,8 +507,20 @@ public class DownloadService extends Service {
                     ? savedNames.get(0)
                     : "Карусель · " + savedNames.size() + " файлов";
 
-            recordHistory(task, savedUris, displayName, mime);
-            publishComplete(task, savedUris, displayName, mime);
+            synchronized (queueLock) {
+                checkCancellation(task);
+                publishSavedFiles(task, savedUris);
+                committed = recordHistory(task, savedUris, displayName, mime, savedBytes);
+                if (!committed) throw new IllegalStateException("Не удалось сохранить запись о загрузке");
+                task.finished = true;
+                persistQueueLocked();
+            }
+            String detail = displayName;
+            int actualQuality = json.optInt("actual_quality");
+            if (actualQuality > 0) detail += " · " + actualQuality + "p";
+            if ("single".equals(kind) && json.has("has_audio") && !json.optBoolean("has_audio"))
+                detail += " · В исходном видео нет звука";
+            publishComplete(task, savedUris, displayName, mime, detail);
             showCompletedNotification(task, savedUris, displayName, mime);
 
             if (cleanupAnchor != null) {
@@ -378,16 +533,36 @@ public class DownloadService extends Service {
                 message = e.getClass().getSimpleName();
             }
 
-            if (message.contains("CANCELLED_BY_USER") || cancelFile.exists()) {
+            if (task.interrupted) return;
+            if (task.cancelled || e instanceof TaskCancelled || message.contains("CANCELLED_BY_USER")) {
+                synchronized (queueLock) {
+                    if (!paused.contains(task)) paused.add(task);
+                    persistQueueLocked();
+                }
                 publishCancelled(task);
-            } else {
-                publishError(task, message);
-                showErrorNotification(task, message);
+            } else if (!committed) {
+                synchronized (queueLock) {
+                    if (!task.cancelled) {
+                        paused.add(task);
+                        recordFailure(task);
+                        persistQueueLocked();
+                    }
+                }
+                String userMessage = friendlyError(message);
+                publishError(task, userMessage);
+                showErrorNotification(task, userMessage);
             }
 
         } finally {
-            if (progressFile.exists()) progressFile.delete();
-            if (cancelFile.exists()) cancelFile.delete();
+            if (!committed) for (Uri uri : savedUris) {
+                try { getContentResolver().delete(uri, null, null); } catch (RuntimeException ignored) {}
+            }
+            if (!committed) clearPendingMedia();
+            if (wakeLock != null && wakeLock.isHeld()) {
+                try { wakeLock.release(); } catch (RuntimeException ignored) {}
+            }
+            progressFile.delete();
+            cancelFile.delete();
         }
     }
 
@@ -419,6 +594,9 @@ public class DownloadService extends Service {
                                     percent,
                                     stage,
                                     progressDetails(downloaded, total, speed, eta)
+                                            + (p.length >= 8 && !p[7].isEmpty() && !"0".equals(p[7])
+                                                ? " · " + p[7] + "p" : "")
+                                            + (p.length >= 7 && !p[6].isEmpty() ? " · " + p[6] : "")
                             );
                         }
                     }
@@ -437,6 +615,7 @@ public class DownloadService extends Service {
     }
 
     private void publishProgress(Task task, int percent, String stage, String details) {
+        if (task.interrupted || task.finished || (task.cancelled && !"Отмена…".equals(stage))) return;
         Intent intent = new Intent(EVENT_PROGRESS);
         intent.setPackage(getPackageName());
         intent.putExtra(EXTRA_TASK_ID, task.id);
@@ -445,14 +624,20 @@ public class DownloadService extends Service {
         intent.putExtra(EXTRA_DETAILS, details);
         sendBroadcast(intent);
 
-        ensureForeground(stage, queueSizeIncludingCurrent(), percent);
+        main.post(() -> {
+            synchronized (queueLock) {
+                if (currentTask == task && !destroyed)
+                    ensureForeground(stage, queueSizeIncludingCurrent(), percent);
+            }
+        });
     }
 
     private void publishComplete(
             Task task,
             ArrayList<Uri> uris,
             String name,
-            String mime
+            String mime,
+            String detail
     ) {
         Intent intent = new Intent(EVENT_COMPLETE);
         intent.setPackage(getPackageName());
@@ -460,6 +645,7 @@ public class DownloadService extends Service {
         intent.putExtra(EXTRA_URL, task.url);
         intent.putExtra(EXTRA_MODE, task.mode);
         intent.putExtra(EXTRA_NAME, name);
+        intent.putExtra(EXTRA_DETAILS, detail);
         intent.putExtra(EXTRA_MIME, mime);
         intent.putExtra(EXTRA_URIS_JSON, urisToJson(uris).toString());
         sendBroadcast(intent);
@@ -495,9 +681,8 @@ public class DownloadService extends Service {
             }
 
             synchronized (queueLock) {
-                for (Task task : queue) {
-                    arr.put(taskJson(task, "queued"));
-                }
+                for (Task task : queue) arr.put(taskJson(task, "queued"));
+                for (Task task : paused) if (task != current) arr.put(taskJson(task, "paused"));
             }
 
             Intent intent = new Intent(EVENT_QUEUE);
@@ -509,7 +694,7 @@ public class DownloadService extends Service {
         }
     }
 
-    private JSONObject taskJson(Task task, String state) throws Exception {
+    private static JSONObject taskJson(Task task, String state) throws Exception {
         JSONObject object = new JSONObject();
         object.put("id", task.id);
         object.put("url", task.url);
@@ -616,6 +801,7 @@ public class DownloadService extends Service {
     private void showErrorNotification(Task task, String message) {
         Intent retry = new Intent(this, DownloadService.class);
         retry.setAction(ACTION_RETRY);
+        retry.putExtra(EXTRA_TASK_ID, task.id);
         retry.putExtra(EXTRA_URL, task.url);
         retry.putExtra(EXTRA_MODE, task.mode);
 
@@ -736,186 +922,225 @@ public class DownloadService extends Service {
                 .createNotificationChannel(channel);
     }
 
-    private Uri saveToDownloads(File source) throws Exception {
-        String name = source.getName();
-        String mime = mimeForName(name);
-
-        ContentResolver resolver = getContentResolver();
-        ContentValues values = new ContentValues();
-        values.put(MediaStore.Downloads.DISPLAY_NAME, name);
-        values.put(MediaStore.Downloads.MIME_TYPE, mime);
-        values.put(
-                MediaStore.Downloads.RELATIVE_PATH,
-                Environment.DIRECTORY_DOWNLOADS
-        );
-        values.put(MediaStore.Downloads.IS_PENDING, 1);
-
-        Uri uri = resolver.insert(
-                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                values
-        );
-
-        if (uri == null) {
-            throw new IllegalStateException(
-                    "Android не создал файл в Downloads"
-            );
+    private Uri saveToDownloads(Task task, File source) throws Exception {
+        checkCancellation(task);
+        final String name = source.getName(), mime = mimeForName(name);
+        final String relative;
+        final Uri collection;
+        if (mime.startsWith("video/")) {
+            collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            relative = Environment.DIRECTORY_MOVIES + "/Hvati";
+        } else if (mime.startsWith("image/")) {
+            collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            relative = Environment.DIRECTORY_PICTURES + "/Hvati";
+        } else if (mime.startsWith("audio/")) {
+            collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            relative = Environment.DIRECTORY_MUSIC + "/Hvati";
+        } else {
+            collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            relative = Environment.DIRECTORY_DOWNLOADS + "/Hvati";
         }
-
+        ensureSpace(Environment.getExternalStorageDirectory(), source.length());
+        final ContentResolver resolver = getContentResolver();
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+        values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+        values.put(MediaStore.MediaColumns.RELATIVE_PATH, relative);
+        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+        Uri uri = resolver.insert(collection, values);
+        if (uri == null) throw new IllegalStateException("Android не создал файл в медиатеке");
+        long started = android.os.SystemClock.elapsedRealtime();
         try {
-            try (
-                    InputStream in = new FileInputStream(source);
-                    OutputStream out = resolver.openOutputStream(uri)
-            ) {
-                if (out == null) {
-                    throw new IllegalStateException(
-                            "Android не открыл файл для записи"
-                    );
+            trackPendingMedia(uri);
+            long length = source.length(), written = 0, last = 0;
+            try (InputStream in = new FileInputStream(source); OutputStream out = resolver.openOutputStream(uri)) {
+                if (out == null) throw new IllegalStateException("Android не открыл файл для записи");
+                byte[] buffer = new byte[1024 * 512];
+                while (true) {
+                    checkCancellation(task);
+                    int n = in.read(buffer);
+                    if (n == -1) break;
+                    out.write(buffer, 0, n);
+                    written += n;
+                    long now = android.os.SystemClock.elapsedRealtime();
+                    if (now - last >= 250) {
+                        int percent = length > 0 ? (int) Math.min(99, 100.0 * written / length) : -1;
+                        publishProgress(task, percent, "Сохраняю файл…", formatBytes(written) + " / " + formatBytes(length));
+                        last = now;
+                    }
                 }
-
-                byte[] buffer = new byte[1024 * 256];
-                int read;
-
-                while ((read = in.read(buffer)) != -1) {
-                    out.write(buffer, 0, read);
-                }
-
+                checkCancellation(task);
                 out.flush();
             }
-
-            ContentValues done = new ContentValues();
-            done.put(MediaStore.Downloads.IS_PENDING, 0);
-            resolver.update(uri, done, null, null);
+            if (written == 0 || written != length) throw new IllegalStateException("Запись файла не завершена");
+            checkCancellation(task);
+            // Keep the entry hidden until all outputs have been written.
+            logStage("media_write", android.os.SystemClock.elapsedRealtime() - started, written);
             return uri;
-
         } catch (Throwable e) {
-            resolver.delete(uri, null, null);
+            try { resolver.delete(uri, null, null); } catch (RuntimeException ignored) {}
             throw e;
         }
     }
 
-    private File convertToMp3(
-            File source,
-            File dir,
-            String outputName
-    ) throws Exception {
-        String safeName = outputName.endsWith(".mp3")
-                ? outputName
-                : outputName + ".mp3";
-
-        File target = new File(dir, safeName);
-        if (target.exists()) target.delete();
-
-        String[] args = {
-                "-y",
-                "-i", source.getAbsolutePath(),
-                "-vn",
-                "-map_metadata", "0",
-                "-codec:a", "libmp3lame",
-                "-q:a", "2",
-                target.getAbsolutePath()
-        };
-
-        FFmpegSession session = FFmpegKit.executeWithArguments(args);
-
-        if (!ReturnCode.isSuccess(session.getReturnCode())
-                || !target.exists()
-                || target.length() == 0) {
-            throw new IllegalStateException(
-                    "FFmpeg не смог собрать MP3"
-            );
+    private void publishSavedFiles(Task task, List<Uri> uris) throws Exception {
+        ContentValues done = new ContentValues();
+        done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+        long started = android.os.SystemClock.elapsedRealtime();
+        for (Uri uri : uris) {
+            checkCancellation(task);
+            if (getContentResolver().update(uri, done, null, null) != 1)
+                throw new IllegalStateException("Ошибка регистрации файла в медиатеке");
         }
+        logStage("media_index", android.os.SystemClock.elapsedRealtime() - started, 0);
+    }
 
+    private static final class Tracks {
+        String video = "", audio = "";
+        long durationMs;
+    }
+
+    private Tracks requireTracks(File file, boolean video, boolean audio) throws Exception {
+        if (!file.isFile() || file.length() == 0) throw new IllegalStateException("Файл пуст");
+        MediaExtractor extractor = new MediaExtractor();
+        try {
+            extractor.setDataSource(file.getAbsolutePath());
+            Tracks tracks = new Tracks();
+            for (int i = 0; i < extractor.getTrackCount(); i++) {
+                MediaFormat format = extractor.getTrackFormat(i);
+                String mime = format.getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("video/") && tracks.video.isEmpty()) tracks.video = mime;
+                if (mime != null && mime.startsWith("audio/") && tracks.audio.isEmpty()) tracks.audio = mime;
+                if (format.containsKey(MediaFormat.KEY_DURATION))
+                    tracks.durationMs = Math.max(tracks.durationMs, format.getLong(MediaFormat.KEY_DURATION) / 1000);
+            }
+            if ((video && tracks.video.isEmpty()) || (audio && tracks.audio.isEmpty()))
+                throw new IllegalStateException("Проверка медиа: нет ожидаемой дорожки");
+            if (video || audio) {
+                for (int i = 0; i < extractor.getTrackCount(); i++) {
+                    String mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME);
+                    if (mime == null || !(video && mime.startsWith("video/") || audio && mime.startsWith("audio/"))) continue;
+                    extractor.selectTrack(i);
+                    if (extractor.getSampleTime() < 0) {
+                        throw new IllegalStateException("Проверка медиа: дорожка не читается");
+                    }
+                    extractor.unselectTrack(i);
+                }
+            }
+            return tracks;
+        } finally {
+            extractor.release();
+        }
+    }
+
+    private boolean runFfmpeg(Task task, String stage, long durationMs, String[] args) throws Exception {
+        final CountDownLatch ended = new CountDownLatch(1);
+        final long started = android.os.SystemClock.elapsedRealtime();
+        final java.util.concurrent.atomic.AtomicLong last = new java.util.concurrent.atomic.AtomicLong();
+        publishProgress(task, -1, stage, "");
+        FFmpegSession session;
+        synchronized (task) {
+            checkCancellation(task);
+            session = FFmpegKit.executeWithArgumentsAsync(args, complete -> ended.countDown(), null,
+                    stats -> {
+                        if (task.cancelled || task.interrupted) return;
+                        long now = android.os.SystemClock.elapsedRealtime(), was = last.get();
+                        if (now - was < 300 || !last.compareAndSet(was, now)) return;
+                        double time = stats.getTime();
+                        int percent = durationMs > 0 && time >= 0
+                                ? (int) Math.min(99.0, 100.0 * time / durationMs) : -1;
+                        publishProgress(task, percent, stage, "");
+                    });
+            task.ffmpegSessionId = session.getSessionId();
+        }
+        try {
+            while (!ended.await(220, TimeUnit.MILLISECONDS)) {
+                if (task.cancelled || task.interrupted) FFmpegKit.cancel(session.getSessionId());
+            }
+            checkCancellation(task);
+            return ReturnCode.isSuccess(session.getReturnCode());
+        } finally {
+            synchronized (task) { task.ffmpegSessionId = -1; }
+            logStage("ffmpeg", android.os.SystemClock.elapsedRealtime() - started, 0);
+        }
+    }
+
+    private static File processingDirectory(File root, File input) throws Exception {
+        File base = root.getCanonicalFile();
+        File dir = input.getCanonicalFile().getParentFile();
+        while (dir != null && !base.equals(dir.getParentFile())) dir = dir.getParentFile();
+        if (dir == null || !base.equals(dir.getParentFile())) throw new IllegalStateException("Ошибка пути обработки");
+        File target = new File(dir, "processing");
+        if (!target.isDirectory() && !target.mkdirs()) throw new IllegalStateException("Ошибка папки обработки");
         return target;
     }
 
-    private File mergeVideoAudio(
-            File video,
-            File audio,
-            File dir,
-            String outputName
-    ) throws Exception {
-        String safeName = outputName.endsWith(".mp4")
-                ? outputName
-                : outputName + ".mp4";
+    private static File safeTarget(File directory, String name, String extension) {
+        String leaf = new File(name).getName().replaceAll("(?i)\\.(mp3|mp4|mkv)$", "");
+        if (leaf.isEmpty() || ".".equals(leaf) || "..".equals(leaf)) leaf = "download";
+        return new File(directory, leaf + "." + extension);
+    }
 
-        File target = new File(dir, safeName);
-        if (target.exists()) target.delete();
-
-        String[] args = {
-                "-y",
-                "-i", video.getAbsolutePath(),
-                "-i", audio.getAbsolutePath(),
-                "-map", "0:v:0",
-                "-map", "1:a:0",
-                "-c:v", "copy",
-                "-c:a", "aac",
-                "-b:a", "192k",
-                "-movflags", "+faststart",
-                target.getAbsolutePath()
-        };
-
-        FFmpegSession session = FFmpegKit.executeWithArguments(args);
-
-        if (ReturnCode.isSuccess(session.getReturnCode())
-                && target.exists()
-                && target.length() > 0) {
+    private File convertToMp3(Task task, File source, File dir, String outputName) throws Exception {
+        Tracks tracks = requireTracks(source, false, true);
+        File target = safeTarget(dir, outputName, "mp3");
+        ensureSpace(dir, tracks.durationMs > 0 ? tracks.durationMs * 24L + 1048576 : source.length());
+        boolean ok = false;
+        try {
+            String[] args = {"-y", "-i", source.getAbsolutePath(), "-vn", "-map_metadata", "0",
+                    "-codec:a", "libmp3lame", "-b:a", "192k", target.getAbsolutePath()};
+            if (!runFfmpeg(task, "Конвертирую в MP3…", tracks.durationMs, args))
+                throw new IllegalStateException("Ошибка обработки FFmpeg: MP3");
+            requireTracks(target, false, true);
+            ok = true;
             return target;
-        }
-
-        File mkv = new File(
-                dir,
-                safeName.replaceAll("\\.mp4$", ".mkv")
-        );
-
-        String[] fallback = {
-                "-y",
-                "-i", video.getAbsolutePath(),
-                "-i", audio.getAbsolutePath(),
-                "-map", "0:v:0",
-                "-map", "1:a:0",
-                "-c", "copy",
-                mkv.getAbsolutePath()
-        };
-
-        FFmpegSession fallbackSession = FFmpegKit.executeWithArguments(
-                fallback
-        );
-
-        if (!ReturnCode.isSuccess(fallbackSession.getReturnCode())
-                || !mkv.exists()
-                || mkv.length() == 0) {
-            throw new IllegalStateException(
-                    "FFmpeg не смог склеить видео и звук"
-            );
-        }
-
-        return mkv;
-    }
-
-    private void ensureEnoughSpace() {
-        StatFs stat = new StatFs(getCacheDir().getAbsolutePath());
-        long available = stat.getAvailableBytes();
-        long floor = 120L * 1024L * 1024L;
-
-        if (available < floor) {
-            throw new IllegalStateException(
-                    "Мало свободного места: " + formatBytes(available)
-            );
+        } finally {
+            if (!ok) target.delete();
         }
     }
 
-    private void cleanupOldSessions(File root) {
-        if (!root.exists()) return;
-        File[] dirs = root.listFiles();
-        if (dirs == null) return;
+    private static boolean mp4Video(String mime) {
+        return "video/avc".equals(mime) || "video/hevc".equals(mime) || "video/av01".equals(mime);
+    }
 
-        long cutoff = System.currentTimeMillis() - STALE_MS;
-
-        for (File file : dirs) {
-            if (file.isDirectory() && file.lastModified() < cutoff) {
-                deleteRecursively(file);
+    private File mergeVideoAudio(Task task, File video, File audio, File dir, String outputName) throws Exception {
+        Tracks v = requireTracks(video, true, false), a = requireTracks(audio, false, true);
+        long duration = Math.max(v.durationMs, a.durationMs);
+        ensureSpace(dir, video.length() + audio.length() + Math.max(32L << 20, duration * 24L));
+        boolean mp4 = mp4Video(v.video);
+        File target = safeTarget(dir, outputName, mp4 ? "mp4" : "mkv");
+        try {
+            if (attemptMerge(task, video, audio, target, duration, !mp4 || "audio/mp4a-latm".equals(a.audio))) return target;
+            checkCancellation(task);
+            if (mp4) {
+                target = safeTarget(dir, outputName, "mkv");
+                if (attemptMerge(task, video, audio, target, duration, true)) return target;
             }
+            throw new IllegalStateException("Ошибка обработки FFmpeg: склейка дорожек");
+        } finally {
+            if (task.cancelled || task.interrupted) target.delete();
         }
+    }
+
+    private boolean attemptMerge(Task task, File video, File audio, File target, long duration, boolean copyAudio) throws Exception {
+        ArrayList<String> cmd = new ArrayList<>(Arrays.asList("-y", "-i", video.getAbsolutePath(), "-i",
+                audio.getAbsolutePath(), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", copyAudio ? "copy" : "aac"));
+        if (!copyAudio) cmd.addAll(Arrays.asList("-b:a", "192k"));
+        cmd.add(target.getAbsolutePath());
+        boolean ok = false;
+        try {
+            if (!runFfmpeg(task, "Склеиваю видео и звук…", duration, cmd.toArray(new String[0]))) return false;
+            try { requireTracks(target, true, true); } catch (Exception invalid) { return false; }
+            ok = true;
+            return true;
+        } finally {
+            if (!ok) target.delete();
+        }
+    }
+
+    private void ensureSpace(File directory, long needed) {
+        long available = new StatFs(directory.getAbsolutePath()).getAvailableBytes();
+        if (available < needed) throw new IllegalStateException("Мало свободного места: " + formatBytes(available));
     }
 
     private void cleanupSessionContaining(File root, File file) {
@@ -956,11 +1181,57 @@ public class DownloadService extends Service {
         file.delete();
     }
 
-    private void recordHistory(
+    private static final String PREF_PENDING_URIS = "pending_media_v1";
+    private SharedPreferences prefs() { return getSharedPreferences(PREFS, MODE_PRIVATE); }
+
+    private void trackPendingMedia(Uri uri) throws Exception {
+        JSONArray pending = new JSONArray(prefs().getString(PREF_PENDING_URIS, "[]"));
+        pending.put(uri.toString());
+        if (!prefs().edit().putString(PREF_PENDING_URIS, pending.toString()).commit())
+            throw new IllegalStateException("Не удалось сохранить состояние записи");
+    }
+
+    private void clearPendingMedia() {
+        prefs().edit().remove(PREF_PENDING_URIS).commit();
+    }
+
+    private void recoverPendingMedia() {
+        try {
+            JSONArray pending = new JSONArray(prefs().getString(PREF_PENDING_URIS, "[]"));
+            for (int i = 0; i < pending.length(); i++) {
+                Uri uri = Uri.parse(pending.getString(i));
+                try { getContentResolver().delete(uri, null, null); } catch (RuntimeException ignored) {}
+            }
+        } catch (Exception ignored) {}
+        clearPendingMedia();
+    }
+
+    private void recordFailure(Task task) {
+        try {
+            JSONArray old = new JSONArray(prefs().getString(PREF_HISTORY, "[]"));
+            JSONArray fresh = new JSONArray();
+            JSONObject row = taskJson(task, "paused");
+            row.put("name", "Не удалось скачать");
+            row.put("task_id", task.id);
+            row.put("time", System.currentTimeMillis());
+            row.put("mime", "*/*");
+            row.put("status", "failed");
+            row.put("uris", new JSONArray());
+            fresh.put(row);
+            for (int i = 0; i < old.length() && fresh.length() < 100; i++) {
+                JSONObject previous = old.optJSONObject(i);
+                if (previous != null && !task.id.equals(previous.optString("task_id"))) fresh.put(previous);
+            }
+            prefs().edit().putString(PREF_HISTORY, fresh.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    private boolean recordHistory(
             Task task,
             ArrayList<Uri> uris,
             String name,
-            String mime
+            String mime,
+            long bytes
     ) {
         try {
             SharedPreferences prefs = getSharedPreferences(
@@ -974,7 +1245,11 @@ public class DownloadService extends Service {
             JSONArray fresh = new JSONArray();
 
             JSONObject item = new JSONObject();
-            item.put("time", System.currentTimeMillis());
+            long now = System.currentTimeMillis();
+            item.put("time", now);
+            item.put("bytes", bytes);
+            item.put("task_id", task.id);
+            item.put("status", "complete");
             item.put("name", name);
             item.put("mime", mime);
             item.put("mode", task.mode);
@@ -985,18 +1260,74 @@ public class DownloadService extends Service {
 
             for (
                     int i = 0;
-                    i < old.length() && fresh.length() < 20;
+                    i < old.length() && fresh.length() < 100;
                     i++
             ) {
-                fresh.put(old.get(i));
+                JSONObject previous = old.optJSONObject(i);
+                if (previous != null && !task.id.equals(previous.optString("task_id"))) fresh.put(previous);
             }
 
-            prefs.edit()
-                    .putString(PREF_HISTORY, fresh.toString())
-                    .apply();
-
-        } catch (Throwable ignored) {
+            JSONObject stats = new JSONObject(prefs.getString(PREF_STATS, "{}"));
+            String month = new SimpleDateFormat("yyyy-MM", Locale.ROOT).format(new Date(now));
+            JSONObject total = stats.optJSONObject(month);
+            if (total == null) total = new JSONObject();
+            total.put("count", total.optLong("count") + 1);
+            total.put("bytes", total.optLong("bytes") + bytes);
+            stats.put(month, total);
+            return prefs.edit().putString(PREF_HISTORY, fresh.toString())
+                    .putString(PREF_STATS, stats.toString()).remove(PREF_PENDING_URIS).commit();
+        } catch (Exception ignored) {
+            return false;
         }
+    }
+
+    private static final String PREF_DIAGNOSTICS = "download_diagnostics";
+    public static String copyDiagnostics(Context context) {
+        String log = context.getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_DIAGNOSTICS, "");
+        return "Hvati " + BuildConfig.VERSION_NAME + " · Android " + Build.VERSION.SDK_INT
+                + " · yt-dlp 2026.12.6 · FFmpegKit 8.1.7\n" + log;
+    }
+
+    private synchronized void logStage(String stage, long ms, long bytes) {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String previous = prefs.getString(PREF_DIAGNOSTICS, "");
+        String row = System.currentTimeMillis() + " " + stage + " " + ms + " ms " + bytes + " bytes\n";
+        String all = previous + row;
+        if (all.length() > 8000) {
+            int boundary = all.indexOf('\n', all.length() - 7600);
+            if (boundary >= 0) all = all.substring(boundary + 1);
+        }
+        prefs.edit().putString(PREF_DIAGNOSTICS, all).apply();
+    }
+
+    private String friendlyError(String raw) {
+        String lower = raw.toLowerCase(Locale.ROOT);
+        String code; String message;
+        if (lower.contains("sign in to confirm") || lower.contains("login required") || lower.contains("требуется авторизация")) {
+            code = "authorization"; message = "Площадка требует вход. Для этой ссылки загрузка без входа недоступна.";
+        } else if (lower.contains("javascript") || lower.contains("js runtime") || lower.contains("ejs")) {
+            code = "js_runtime"; message = "Не удалось обработать JavaScript площадки.";
+        } else if (lower.contains("нет места") || lower.contains("мало свободного места") || lower.contains("no space left") || lower.contains("enospc") || lower.contains("insufficient_space")) {
+            code = "no_space"; message = "Недостаточно места для загрузки и обработки файла.";
+        } else if (lower.contains("format") || lower.contains("видеопоток") || lower.contains("подходящего качества")) {
+            code = "format"; message = "Нет подходящего формата для этого качества.";
+        } else if (lower.contains("timed out") || lower.contains("timeout") || lower.contains("connect") || lower.contains("failed to resolve") || lower.contains("network")) {
+            code = "network"; message = "Соединение прервалось. Проверь интернет и продолжи загрузку.";
+        } else if (lower.contains("404") || lower.contains("removed") || lower.contains("deleted")) {
+            code = "removed"; message = "Видео недоступно или удалено.";
+        } else if (lower.contains("expired") || lower.contains("410")) {
+            code = "expired"; message = "Срок ссылки истёк. Вставь свежую ссылку.";
+        } else if (lower.contains("ffmpeg") || lower.contains("проверка медиа")) {
+            code = "processing"; message = "Не удалось обработать медиафайл.";
+        } else if (lower.contains("mediastore") || lower.contains("медиатек") || lower.contains("запис")) {
+            code = "storage"; message = "Не удалось сохранить файл.";
+        } else if (lower.contains("unexpected response") || lower.contains("unsupported url")) {
+            code = "source"; message = "Площадка не отдала файл или изменила способ его выдачи.";
+        } else {
+            code = "unknown"; message = "Загрузка прервалась. Можно продолжить из очереди.";
+        }
+        logStage("error_" + code, 0, 0);
+        return message;
     }
 
     private JSONArray urisToJson(List<Uri> uris) {
@@ -1023,6 +1354,9 @@ public class DownloadService extends Service {
         if (lower.endsWith(".mp3")) return "audio/mpeg";
         if (lower.endsWith(".mp4")) return "video/mp4";
         if (lower.endsWith(".webm")) return "video/webm";
+        if (lower.endsWith(".mov")) return "video/quicktime";
+        if (lower.endsWith(".m4a")) return "audio/mp4";
+        if (lower.endsWith(".opus") || lower.endsWith(".ogg")) return "audio/ogg";
         if (lower.endsWith(".m4v")) return "video/x-m4v";
         if (lower.endsWith(".mkv")) return "video/x-matroska";
 

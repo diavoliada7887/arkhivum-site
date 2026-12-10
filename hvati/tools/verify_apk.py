@@ -11,16 +11,17 @@ with zipfile.ZipFile(apk) as archive:
     assert archive.testzip() is None, 'Corrupt APK ZIP entry'
     names = archive.namelist()
     dex = b''.join(archive.read(n) for n in names if n.endswith('.dex'))
-    for name in ('MainActivity', 'ShareActivity', 'DownloadService'):
+    for name in ('MainActivity', 'ShareActivity', 'DownloadService', 'PythonEngineService'):
         assert ('Lcom/oksana/hvati/' + name + ';').encode() in dex, name
     manifest = subprocess.check_output([aapt, 'dump', 'xmltree', apk, 'AndroidManifest.xml'], text=True)
-    for name in ('MainActivity', 'ShareActivity', 'DownloadService', 'dataSync'):
+    for name in ('MainActivity', 'ShareActivity', 'DownloadService', 'PythonEngineService', 'dataSync'):
         # dataSync is compiled as an enum, checked via foregroundServiceType below.
         if name != 'dataSync': assert name in manifest, name
-    assert 'foregroundServiceType' in manifest
+    assert 'foregroundServiceType' in manifest and 'android.permission.WAKE_LOCK' in manifest
+    assert ':hvati_engine' in manifest
     assert 'com.oksana.hvati.autonomous' in manifest
     badging = subprocess.check_output([aapt, 'dump', 'badging', apk], text=True)
-    assert "versionCode='40'" in badging and "versionName='4.0-beta'" in badging
+    assert "versionCode='41'" in badging and "versionName='4.1-beta'" in badging
     print('PASS package, version, manifest and DEX components')
     for name in ('ic_launcher.xml', 'ic_launcher_round.xml'):
         paths = [n for n in names if 'mipmap-anydpi-v26' in n and n.endswith('/' + name)]
@@ -42,6 +43,23 @@ with zipfile.ZipFile(apk) as archive:
             offset += length + 12
         assert zlib.decompress(pixels), name
     print('PASS both adaptive XML resources and all 15 launcher PNGs / CRC / pixel compression')
+    qjs = archive.read('lib/arm64-v8a/libhvati-qjs.so')
+    assert qjs[:6] == b'\x7fELF\x02\x01', 'Expected little-endian ELF64'
+    assert struct.unpack_from('<HH', qjs, 16) == (3, 183), 'Expected PIE / ARM64'
+    phoff, = struct.unpack_from('<Q', qjs, 32)
+    phentsize, phnum = struct.unpack_from('<HH', qjs, 54)
+    loads = 0
+    interp = None
+    for i in range(phnum):
+        kind, _, offset, _, _, length, _, align = struct.unpack_from('<IIQQQQQQ', qjs, phoff + i * phentsize)
+        if kind == 1:
+            loads += 1
+            assert align >= 16384, 'QuickJS segment not aligned for 16 KiB pages'
+        if kind == 3:
+            interp = qjs[offset:offset+length].rstrip(b'\0')
+    assert loads and interp == b'/system/bin/linker64', interp
+    assert 'assets/Hvati-QuickJS-NG-LICENSE.txt' in names
+    print('PASS Android ARM64 QuickJS PIE and license packaged')
     python_names = []
     for name in names:
         if 'chaquopy' in name and name.endswith(('.imy', '.zip')):
@@ -52,4 +70,5 @@ with zipfile.ZipFile(apk) as archive:
                     python_names.extend(nested.namelist())
     for module in ('downloader', 'image_downloader', 'probe', 'media_formats'):
         assert any(n.rsplit('/', 1)[-1] in (module+'.py', module+'.pyc') for n in python_names), module
+    assert any('yt_dlp_ejs' in n for n in python_names), 'Offline EJS package missing'
     print('PASS downloader, image_downloader, probe and shared format module packaged')

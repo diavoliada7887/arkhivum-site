@@ -1,6 +1,7 @@
 name: Build Hvati APK
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - hvati-apk-v1
@@ -18,6 +19,9 @@ on:
       - 'hvati/**'
       - '.github/workflows/build-hvati-apk.yml'
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -27,6 +31,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
 
       - name: Java 17
         uses: actions/setup-java@v4
@@ -52,50 +57,83 @@ jobs:
           SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
           echo "Using $SDKMANAGER"
           yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
 
       - name: Test metadata estimates
         run: |
-          python -m pip install yt-dlp==2026.12.6
+          python -m pip install yt-dlp==2026.12.6 yt-dlp-ejs==0.9.0
           python -m unittest discover -s hvati/tests -v
 
-      - name: Build debug APK
-        working-directory: hvati
-        run: gradle :app:assembleDebug --no-daemon --stacktrace
+      - name: Build Android ARM64 QuickJS-NG
+        run: bash hvati/tools/build_quickjs.sh "$ANDROID_HOME/ndk/27.2.12479018"
 
-      - name: Re-sign APK for sideload compatibility
+      - name: Build unsigned release APK
+        working-directory: hvati
+        run: gradle :app:testReleaseUnitTest :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Verify unsigned APK package, version and contents
+        run: python hvati/tools/verify_apk.py hvati/app/build/outputs/apk/release/app-release-unsigned.apk "$ANDROID_HOME/build-tools/35.0.0/aapt"
+
+      - name: Sign release with the permanent owner key
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/hvati-v4-autonomous'
+        env:
+          HVATI_KEYSTORE_B64: ${{ secrets.HVATI_KEYSTORE_B64 }}
+          HVATI_KEYSTORE_PASSWORD: ${{ secrets.HVATI_KEYSTORE_PASSWORD }}
+          HVATI_KEY_ALIAS: ${{ vars.HVATI_KEY_ALIAS }}
+          HVATI_KEY_PASSWORD: ${{ secrets.HVATI_KEY_PASSWORD }}
+          HVATI_SIGNER_SHA256: ${{ vars.HVATI_SIGNER_SHA256 }}
         run: |
-          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
-          keytool -genkeypair -noprompt \
-            -keystore hvati-sideload.keystore \
-            -storepass android \
-            -alias hvati \
-            -keypass android \
-            -dname "CN=Hvati,O=Oksana,C=RU" \
-            -keyalg RSA -keysize 2048 -validity 10000
-          "$APKSIGNER" sign \
-            --ks hvati-sideload.keystore \
-            --ks-key-alias hvati \
-            --ks-pass pass:android \
-            --key-pass pass:android \
+          set -euo pipefail
+          for name in HVATI_KEYSTORE_B64 HVATI_KEYSTORE_PASSWORD HVATI_KEY_ALIAS HVATI_KEY_PASSWORD HVATI_SIGNER_SHA256; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Permanent signing is not configured ($name missing). No release will be uploaded."
+              exit 1
+            fi
+          done
+          expected="${HVATI_SIGNER_SHA256//:/}"
+          expected="${expected,,}"
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::HVATI_SIGNER_SHA256 must be the expected SHA-256 certificate fingerprint."
+            exit 1
+          fi
+          apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          zipalign="$ANDROID_HOME/build-tools/35.0.0/zipalign"
+          umask 077
+          dir="$(mktemp -d "$RUNNER_TEMP/hvati-signing.XXXXXX")"
+          trap 'rm -rf -- "$dir"' EXIT
+          printf '%s' "$HVATI_KEYSTORE_B64" | base64 --decode > "$dir/owner.keystore"
+          unset HVATI_KEYSTORE_B64
+          "$zipalign" -P 16 -f 4 hvati/app/build/outputs/apk/release/app-release-unsigned.apk "$dir/aligned.apk"
+          "$apksigner" sign \
+            --ks "$dir/owner.keystore" \
+            --ks-key-alias "$HVATI_KEY_ALIAS" \
+            --ks-pass env:HVATI_KEYSTORE_PASSWORD \
+            --key-pass env:HVATI_KEY_PASSWORD \
             --v1-signing-enabled true \
             --v2-signing-enabled true \
             --v3-signing-enabled true \
-            --out Hvati-v4.0-beta.apk \
-            hvati/app/build/outputs/apk/debug/app-debug.apk
+            --out Hvati-v4.1-beta.apk \
+            "$dir/aligned.apk"
+          unset HVATI_KEYSTORE_PASSWORD HVATI_KEY_PASSWORD
+          result="$("$apksigner" verify --verbose --print-certs Hvati-v4.1-beta.apk)"
+          actual="$(sed -En 's/^.*[Ss]igner.*certificate SHA-256 digest: *([0-9a-fA-F]{64}) *$/\1/p' <<< "$result" | tr '[:upper:]' '[:lower:]' | sort -u)"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::APK certificate does not match the pinned owner certificate."
+            rm -f -- Hvati-v4.1-beta.apk
+            exit 1
+          fi
+          "$zipalign" -c -P 16 4 Hvati-v4.1-beta.apk
+          printf '%s\n' "$result"
 
-      - name: Verify APK
-        run: |
-          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
-          AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)"
-          echo "=== APK SIGNATURE ==="
-          "$APKSIGNER" verify --verbose --print-certs Hvati-v4.0-beta.apk
-          echo "=== APK BADGING ==="
-          python hvati/tools/verify_apk.py Hvati-v4.0-beta.apk "$AAPT"
+      - name: Verify signed APK package, version and contents
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/hvati-v4-autonomous'
+        run: python hvati/tools/verify_apk.py Hvati-v4.1-beta.apk "$ANDROID_HOME/build-tools/35.0.0/aapt"
 
-      - name: Upload APK
+      - name: Upload signed APK
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/hvati-v4-autonomous'
         uses: actions/upload-artifact@v4
         with:
-          name: Hvati-v4.0-beta
-          path: Hvati-v4.0-beta.apk
+          name: Hvati-v4.1-beta
+          path: Hvati-v4.1-beta.apk
+          if-no-files-found: error
           retention-days: 14

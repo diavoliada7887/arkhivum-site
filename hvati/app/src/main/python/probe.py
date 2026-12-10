@@ -1,72 +1,115 @@
-"""Optional metadata only. No media downloader, postprocessing or output files."""
+"""Metadata-only probe and short-lived in-memory reuse for the same URL."""
+
+from collections import OrderedDict
+from copy import deepcopy
 import json
-import math
+import os
+from threading import Condition, RLock
+import time
 
 from yt_dlp import YoutubeDL
-from media_formats import YOUTUBE_AUDIO, is_youtube, video_format
+from media_formats import (MP3_BITRATE_KBPS, QUALITY_MODES, choose, is_tiktok,
+                          positive, quality_warning, stream_size)
+
+_META_TTL = 90
+_LIMIT = 12
+_LOCK = RLock()
+_CACHE = OrderedDict()
+_READY = Condition(_LOCK)
+_FETCHING = set()
+
+# Kept for tools or callers that used this helper.
+_size_of = stream_size
 
 
-def _positive(value):
+def source_options(url):
+    opts = {"http_headers": {"Referer": "https://www.tiktok.com/"}} if is_tiktok(url) else {}
+    runtime = os.environ.get("HVATI_QJS")
+    if runtime and os.path.isfile(runtime) and os.access(runtime, os.X_OK):
+        opts["js_runtimes"] = {"quickjs": {"path": runtime}}
+    return opts
+
+
+def get_cached(url):
+    with _LOCK:
+        hit = _CACHE.get(url)
+        if not hit:
+            return None
+        until, info = hit
+        if until < time.monotonic():
+            _CACHE.pop(url, None)
+            return None
+        _CACHE.move_to_end(url)
+        return deepcopy(info)
+
+
+def put_cached(url, info):
+    if not info or info.get("_type") in ("playlist", "multi_video"):
+        return
+    if not info.get("formats") and not info.get("url"):
+        return
+    with _LOCK:
+        _CACHE[url] = time.monotonic() + _META_TTL, deepcopy(info)
+        _CACHE.move_to_end(url)
+        while len(_CACHE) > _LIMIT:
+            _CACHE.popitem(last=False)
+
+
+def invalidate(url):
+    with _LOCK:
+        _CACHE.pop(url, None)
+
+
+def load_metadata(url, fetch, check_cancel=lambda: None):
+    """Reuse a completed probe, or briefly share its in-flight request."""
+    with _READY:
+        while True:
+            check_cancel()
+            cached = get_cached(url)
+            if cached is not None:
+                return cached
+            if url not in _FETCHING:
+                _FETCHING.add(url)
+                break
+            _READY.wait(0.2)
     try:
-        value = float(value)
-        return value if math.isfinite(value) and value > 0 else 0
-    except (TypeError, ValueError, OverflowError):
-        return 0
+        info = fetch()
+        put_cached(url, info)
+        return info
+    finally:
+        with _READY:
+            _FETCHING.discard(url)
+            _READY.notify_all()
 
 
-def _size_of(fmt, duration):
-    if not fmt:
-        return 0
-    for key in ("filesize", "filesize_approx"):
-        size = _positive(fmt.get(key))
-        if size:
-            return int(size)
-    rate = _positive(fmt.get("tbr"))
-    if not rate:
-        rate = _positive(fmt.get("vbr")) + _positive(fmt.get("abr"))
-    duration = _positive(fmt.get("duration")) or _positive(duration)
-    return int(rate * 1000 / 8 * duration) if rate and duration else 0
-
-
-def _select(ydl, formats, spec):
-    # yt-dlp has already sorted these formats by its own preference policy.
-    # Use its selector, not a separate height/bitrate approximation of 'best'.
-    selector = ydl.build_format_selector(spec)
-    context = {
-        "formats": formats,
-        "has_merged_format": any(
-            "none" not in (f.get("acodec"), f.get("vcodec")) for f in formats),
-        "incomplete_formats": (
-            all(f.get("vcodec") == "none" for f in formats)
-            or all(f.get("acodec") == "none" for f in formats)),
-    }
-    return next(iter(selector(context)), None)
-
-
-def estimate(ydl, info, youtube):
-    # A carousel/playlist can contain several different files. Do not label it
-    # with the first slide's size, or accidentally expand the whole playlist.
+def estimate(ydl, info, youtube=False, *, tiktok=False):
+    # A carousel can contain multiple different files; don't show the first
+    # slide's size for the whole item.
     if not info or info.get("_type") in ("playlist", "multi_video"):
         return {}
-    formats = info.get("formats") or ([info] if info.get("url") else [])
-    duration = _positive(info.get("duration"))
-    result = {}
-    audio = _select(ydl, formats, YOUTUBE_AUDIO) if youtube else None
-    for mode in ("240", "480", "720", "1080"):
-        selected = _select(ydl, formats, video_format(mode, youtube))
-        size = _size_of(selected, duration)
-        if youtube:
-            audio_size = _size_of(audio, duration)
-            # A partial estimate is misleading; leave the label alone unless
-            # both streams can be estimated. Mux/container overhead is ignored.
-            size = size + audio_size if size and audio_size else 0
-        result[mode] = size
-    result["mp3"] = int(duration * 192000 / 8) if duration else 0
+    duration = positive(info.get("duration"))
+    result, actuals, warnings = {}, {}, {}
+    for value in QUALITY_MODES:
+        mode = str(value)
+        choice = choose(info, mode, tiktok=tiktok)
+        if not choice:
+            result[mode] = 0
+            continue
+        first, second, actual = choice
+        size = stream_size(first, duration)
+        second_size = stream_size(second, duration)
+        result[mode] = (size + second_size if size and second_size else 0) if second else size
+        actuals[mode] = actual
+        warning = quality_warning(value, actual)
+        if warning:
+            warnings[mode] = warning
+    result["mp3"] = int(duration * MP3_BITRATE_KBPS * 1000 / 8) if duration else 0
+    result["actual_quality"] = actuals
+    result["warnings"] = warnings
     return result
 
 
 def probe(url):
-    youtube = is_youtube(url)
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -76,17 +119,16 @@ def probe(url):
         "skip_download": True,
         "cachedir": False,
         "check_formats": False,
-        "format": "best",
+        "format": "best/bestvideo/bestaudio",
         "ignore_no_formats_error": True,
         "socket_timeout": 12,
         "retries": 0,
         "extractor_retries": 0,
+        **source_options(url),
     }
-    if "tiktok.com/" in url.lower():
-        opts["http_headers"] = {"Referer": "https://www.tiktok.com/"}
     try:
         with YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            return json.dumps(estimate(ydl, info, youtube), ensure_ascii=False)
+            info = load_metadata(url, lambda: ydl.extract_info(url, download=False))
+            return json.dumps(estimate(ydl, info, tiktok=is_tiktok(url)), ensure_ascii=False)
     except Exception:
         return "{}"

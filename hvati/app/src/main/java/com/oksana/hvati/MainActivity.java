@@ -4,23 +4,37 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.res.ColorStateList;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Canvas;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.provider.MediaStore;
+import android.provider.DocumentsContract;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.WindowInsets;
+import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
@@ -30,9 +44,6 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import com.chaquo.python.PyObject;
-import com.chaquo.python.Python;
-import com.chaquo.python.android.AndroidPlatform;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -51,13 +62,31 @@ import java.util.regex.Pattern;
 public class MainActivity extends Activity {
 
     private static final Pattern URL_PATTERN = Pattern.compile("https?://\\S+");
-    private static final int BG = Color.rgb(14, 16, 20);
-    private static final int PANEL = Color.rgb(28, 32, 39);
-    private static final int BUTTON = Color.rgb(34, 39, 47);
+    private static final int BG = 0xFF101115;
+    private static final int PANEL = 0xFF1A1D23;
+    private static final int BUTTON = 0xFF262B33;
     private static final int TEXT = Color.rgb(242, 245, 248);
-    private static final int MUTED = Color.rgb(125, 135, 148);
+    private static final int MUTED = 0xFFA8B2BF;
 
+    private static final int ACCENT = 0xFF85D2C7;
+    private static final int ACCENT_INK = 0xFF102321;
+    private static final int SELECTED = 0xFF28423F;
+    private static final int DANGER = 0xFFFFB4AB;
+    private static final String VPN_TEXT = "Если видео открывается через VPN, скачивай через него же. При раздельном туннелировании проверь, что Хвать включён в VPN";
+
+    private final ScrollView[] pages = new ScrollView[4];
+    private final Button[] navButtons = new Button[4];
+    private LinearLayout navigation;
+    private int selectedTab;
     private EditText urlBox;
+    private EditText historySearch;
+    private TextView platform;
+    private TextView stats;
+    private TextView audioEstimate;
+    private Button activeCancel;
+    private Button videoType;
+    private String currentTaskId;
+    private String lastVideoMode = "720";
     private TextView recommendation;
     private TextView status;
     private TextView percentText;
@@ -122,7 +151,12 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         buildUi();
+        if (savedInstanceState != null) {
+            urlBox.setText(savedInstanceState.getString("url", ""));
+            selectTab(Math.max(0, Math.min(3, savedInstanceState.getInt("tab", 0))));
+        }
         requestNotificationsIfNeeded();
     }
 
@@ -140,6 +174,15 @@ public class MainActivity extends Activity {
             registerReceiver(receiver, filter);
         }
         refreshHistory();
+        refreshStats();
+        DownloadService.refreshQueue(this);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putString("url", urlBox.getText().toString());
+        state.putInt("tab", selectedTab);
     }
 
     @Override
@@ -169,175 +212,207 @@ public class MainActivity extends Activity {
     }
 
     private void buildUi() {
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        scroll.setBackgroundColor(BG);
+        LinearLayout shell = column();
+        shell.setBackgroundColor(BG);
+        // API 35 enforces edge-to-edge. The root owns all insets, including the IME,
+        // so status bar, display cutout, navigation and keyboard cannot cover controls.
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            shell.setOnApplyWindowInsetsListener((view, insets) -> {
+                android.graphics.Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                view.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
+                if (navigation != null) navigation.setVisibility(insets.isVisible(WindowInsets.Type.ime())
+                        ? View.GONE : View.VISIBLE);
+                return insets;
+            });
+        }
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(18), dp(20), dp(18), dp(24));
-        scroll.addView(root, new ScrollView.LayoutParams(
-                ScrollView.LayoutParams.MATCH_PARENT,
-                ScrollView.LayoutParams.WRAP_CONTENT));
+        for (int i = 0; i < pages.length; i++) {
+            pages[i] = new ScrollView(this);
+            pages[i].setFillViewport(true);
+            pages[i].setClipToPadding(false);
+            pages[i].setVisibility(View.GONE);
+            shell.addView(pages[i], new LinearLayout.LayoutParams(-1, 0, 1));
+        }
 
-        TextView title = text("Хвать", 34, TEXT, true);
-        root.addView(title);
+        buildDownloadPage(pageBody(0));
+        buildFilesPage(pageBody(1));
+        buildHelpPage(pageBody(2));
+        buildProPage(pageBody(3));
 
-        TextView version = text("v" + BuildConfig.VERSION_NAME, 13, MUTED, false);
-        LinearLayout.LayoutParams versionLp = lp();
-        versionLp.topMargin = dp(2);
-        root.addView(version, versionLp);
+        navigation = new LinearLayout(this);
+        navigation.setBackgroundColor(PANEL);
+        navigation.setPadding(dp(6), dp(6), dp(6), dp(6));
+        String[] names = {"Скачать", "Файлы", "Помощь", "PRO"};
+        for (int i = 0; i < names.length; i++) {
+            final int tab = i;
+            Button button = utilityButton(names[i]);
+            button.setTextSize(12);
+            button.setPadding(dp(2), dp(7), dp(2), dp(5));
+            button.setCompoundDrawablePadding(dp(3));
+            button.setOnClickListener(v -> selectTab(tab));
+            navButtons[i] = button;
+            navigation.addView(button, new LinearLayout.LayoutParams(0, dp(60), 1f));
+        }
+        shell.addView(navigation, lp());
+        setContentView(shell);
+        shell.requestApplyInsets();
+        selectTab(0);
+    }
 
-        urlBox = new EditText(this);
-        urlBox.setHint("Вставь ссылку");
-        urlBox.setTextSize(16);
-        urlBox.setSingleLine(false);
-        urlBox.setMinLines(1);
-        urlBox.setMaxLines(2);
+    private LinearLayout column() {
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        return body;
+    }
+
+    private LinearLayout pageBody(int index) {
+        LinearLayout body = column();
+        body.setPadding(dp(16), dp(18), dp(16), dp(20));
+        body.setFocusableInTouchMode(true);
+        pages[index].addView(body, new ScrollView.LayoutParams(-1, -2));
+        return body;
+    }
+
+    private void selectTab(int tab) {
+        if (tab != 0 && urlBox != null && urlBox.hasFocus()) {
+            InputMethodManager keyboard = getSystemService(InputMethodManager.class);
+            if (keyboard != null) keyboard.hideSoftInputFromWindow(urlBox.getWindowToken(), 0);
+            urlBox.clearFocus();
+        }
+        selectedTab = tab;
+        for (int i = 0; i < pages.length; i++) {
+            boolean active = i == tab;
+            pages[i].setVisibility(active ? View.VISIBLE : View.GONE);
+            if (navButtons[i] != null) {
+                Button button = navButtons[i];
+                button.setSelected(active);
+                button.setTextColor(active ? ACCENT : MUTED);
+                button.setBackground(pressable(active ? SELECTED : PANEL, 16));
+                button.setCompoundDrawablesWithIntrinsicBounds(null,
+                        new NavGlyph(i, active ? ACCENT : MUTED), null, null);
+            }
+        }
+        if (tab == 1) refreshHistory();
+        if (tab == 3) refreshStats();
+    }
+
+    private void buildDownloadPage(LinearLayout root) {
+        root.addView(text("Хвать.", 36, TEXT, true), lp());
+        spaced(root, text("Поймал. Сохранил. Твоё.", 16, MUTED, false), 2);
+
+        LinearLayout setup = panel(root, 18);
+        setup.addView(text("Ссылка", 15, TEXT, true), lp());
+        urlBox = field("Вставь ссылку");
         urlBox.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        urlBox.setTextColor(TEXT);
-        urlBox.setHintTextColor(MUTED);
-        urlBox.setBackgroundColor(PANEL);
-        urlBox.setPadding(dp(14), dp(12), dp(14), dp(12));
-        LinearLayout.LayoutParams urlLp = lp();
-        urlLp.topMargin = dp(20);
-        LinearLayout inputRow = new LinearLayout(this);
-        inputRow.setOrientation(LinearLayout.HORIZONTAL);
-        inputRow.addView(urlBox, new LinearLayout.LayoutParams(0, dp(52), 1f));
+        urlBox.setSingleLine(true);
+        LinearLayout input = new LinearLayout(this);
+        input.setGravity(Gravity.CENTER_VERTICAL);
+        input.addView(urlBox, new LinearLayout.LayoutParams(0, -2, 1f));
         Button paste = utilityButton("Вставить");
         paste.setOnClickListener(v -> {
-            android.content.ClipboardManager clipboard = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-            if (clipboard != null && clipboard.hasPrimaryClip()) {
-                CharSequence value = clipboard.getPrimaryClip().getItemAt(0).coerceToText(this);
-                if (value != null) urlBox.setText(value);
+            ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+            ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) return;
+            CharSequence value = clip.getItemAt(0).coerceToText(this);
+            if (value != null) {
+                urlBox.setText(value);
+                urlBox.setSelection(urlBox.length());
             }
         });
-        inputRow.addView(paste, new LinearLayout.LayoutParams(dp(96), dp(52)));
-        root.addView(inputRow, urlLp);
+        LinearLayout.LayoutParams pasteLp = new LinearLayout.LayoutParams(-2, -2);
+        pasteLp.leftMargin = dp(8);
+        input.addView(paste, pasteLp);
+        spaced(setup, input, 8);
 
-        recommendation = text("Видео · обычно удобно 720P", 13, MUTED, false);
-        LinearLayout.LayoutParams recLp = lp();
-        recLp.topMargin = dp(8);
-        root.addView(recommendation, recLp);
+        platform = text("Площадка появится после вставки ссылки", 13, ACCENT, true);
+        spaced(setup, platform, 10);
+        recommendation = text("", 13, MUTED, false);
+        recommendation.setVisibility(View.GONE);
+        spaced(setup, recommendation, 6);
+        urlBox.addTextChangedListener(watch(raw -> {
+            updateRecommendation(raw);
+            scheduleProbe(raw);
+        }));
 
-        urlBox.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
-                updateRecommendation(s.toString());
-                scheduleProbe(s.toString());
-            }
-            @Override public void afterTextChanged(Editable s) { }
-        });
-
-        TextView formatTitle = text("Формат", 18, TEXT, true);
-        LinearLayout.LayoutParams formatLp = lp();
-        formatLp.topMargin = dp(22);
-        root.addView(formatTitle, formatLp);
-
-        mode240 = makeModeButton("240P · эконом", "240");
-        mode480 = makeModeButton("480P", "480");
-        mode720 = makeModeButton("720P", "720");
-        mode1080 = makeModeButton("1080P", "1080");
-        modeMp3 = makeModeButton("MP3 из видео", "mp3");
-
-        selectedMode = getSharedPreferences("hvati_prefs", MODE_PRIVATE).getString("selected_mode", "720");
-        LinearLayout types = new LinearLayout(this);
-        types.setOrientation(LinearLayout.HORIZONTAL);
-        Button videoType = utilityButton("Видео");
-        videoType.setOnClickListener(v -> selectMode("720"));
+        spaced(setup, text("Формат", 15, TEXT, true), 16);
+        mode240 = makeModeButton("240p", "240");
+        mode480 = makeModeButton("480p", "480");
+        mode720 = makeModeButton("720p", "720");
+        mode1080 = makeModeButton("1080p", "1080");
+        modeMp3 = makeModeButton("MP3", "mp3");
         imageMode = makeModeButton("Фото", "images");
+
+        SharedPreferences prefs = getSharedPreferences("hvati_prefs", MODE_PRIVATE);
+        selectedMode = prefs.getString("selected_mode", "720");
+        lastVideoMode = prefs.getString("last_video_mode", "720");
+        if (!isVideoMode(lastVideoMode)) lastVideoMode = "720";
+        LinearLayout types = new LinearLayout(this);
+        videoType = utilityButton("Видео");
+        videoType.setOnClickListener(v -> selectMode(lastVideoMode));
         types.addView(videoType, thirdLp(false, false));
         types.addView(modeMp3, thirdLp(true, false));
         types.addView(imageMode, thirdLp(true, true));
-        root.addView(types, lp());
+        spaced(setup, types, 6);
+
         qualityRow1 = new LinearLayout(this);
         qualityRow1.addView(mode240, halfLp(false));
         qualityRow1.addView(mode480, halfLp(true));
-        root.addView(qualityRow1, lp());
+        spaced(setup, qualityRow1, 8);
         qualityRow2 = new LinearLayout(this);
         qualityRow2.addView(mode720, halfLp(false));
         qualityRow2.addView(mode1080, halfLp(true));
-        root.addView(qualityRow2, lp());
+        spaced(setup, qualityRow2, 6);
+        audioEstimate = text("", 13, MUTED, false);
+        spaced(setup, audioEstimate, 8);
         Button download = utilityButton("Скачать");
-        download.setBackgroundColor(Color.rgb(133,210,199));
-        download.setTextColor(Color.rgb(16,35,33));
+        download.setTextSize(16);
+        download.setTypeface(Typeface.DEFAULT_BOLD);
+        download.setTextColor(ACCENT_INK);
+        download.setBackground(pressable(ACCENT, 16));
+        download.setMinHeight(dp(54));
         download.setOnClickListener(v -> enqueue(selectedMode));
-        root.addView(download, new LinearLayout.LayoutParams(-1, dp(56)));
+        spaced(setup, download, 14);
         selectMode(selectedMode);
-        root.addView(text("Файлы сохраняются в память телефона", 12, MUTED, false));
 
-        LinearLayout utilities = new LinearLayout(this);
-        utilities.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams utilitiesLp = lp();
-        utilitiesLp.topMargin = dp(16);
-        root.addView(utilities, utilitiesLp);
-
-        Button folder = utilityButton("Загрузки");
-        folder.setOnClickListener(v -> { refreshHistory(); new AlertDialog.Builder(this).setTitle("Загрузки").setMessage("Недавние загрузки доступны ниже.").setPositiveButton("Открыть папку", (d,w) -> openDownloadsFolder()).setNegativeButton("Закрыть", null).show(); });
-        LinearLayout.LayoutParams folderLp = new LinearLayout.LayoutParams(0, dp(52), 1f);
-        folderLp.rightMargin = dp(4);
-        utilities.addView(folder, folderLp);
-
-        Button abilities = utilityButton("Помощь");
-        abilities.setOnClickListener(v -> showCapabilities());
-        LinearLayout.LayoutParams abilitiesLp = new LinearLayout.LayoutParams(0, dp(52), 1f);
-        abilitiesLp.leftMargin = dp(4);
-        abilitiesLp.rightMargin = dp(4);
-        utilities.addView(abilities, abilitiesLp);
-
-        Button feedback = utilityButton("Связь");
-        feedback.setOnClickListener(v -> openUrl("https://t.me/hvat_download_bot"));
-        LinearLayout.LayoutParams feedbackLp = new LinearLayout.LayoutParams(0, dp(52), 1f);
-        feedbackLp.leftMargin = dp(4);
-        utilities.addView(feedback, feedbackLp);
-
-        LinearLayout progressRow = new LinearLayout(this);
-        progressRow.setOrientation(LinearLayout.HORIZONTAL);
-        progressRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams progressLp = lp();
-        progressLp.topMargin = dp(24);
-        root.addView(progressRow, progressLp);
-
-        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        progressBar.setMax(100);
-        progressBar.setProgress(0);
-        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(0, dp(12), 1f);
-        progressRow.addView(progressBar, barLp);
-
-        percentText = text("0%", 18, TEXT, true);
-        percentText.setGravity(Gravity.END);
-        LinearLayout.LayoutParams pctLp = new LinearLayout.LayoutParams(dp(72), LinearLayout.LayoutParams.WRAP_CONTENT);
-        pctLp.leftMargin = dp(12);
-        progressRow.addView(percentText, pctLp);
-
-        status = text("Готов", 15, MUTED, false);
-        LinearLayout.LayoutParams stLp = lp();
-        stLp.topMargin = dp(10);
-        root.addView(status, stLp);
-
+        LinearLayout active = panel(root, 14);
+        active.addView(text("Текущая загрузка", 15, TEXT, true), lp());
+        status = text("Готов к загрузке", 14, TEXT, false);
+        spaced(active, status, 8);
         progressDetails = text("", 13, MUTED, false);
-        LinearLayout.LayoutParams detLp = lp();
-        detLp.topMargin = dp(4);
-        root.addView(progressDetails, detLp);
+        spaced(active, progressDetails, 4);
+        LinearLayout progressRow = new LinearLayout(this);
+        progressRow.setGravity(Gravity.CENTER_VERTICAL);
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        progressBar.setIndeterminateTintList(ColorStateList.valueOf(ACCENT));
+        progressBar.setMax(100);
+        progressRow.addView(progressBar, new LinearLayout.LayoutParams(0, dp(10), 1f));
+        percentText = text("—", 15, ACCENT, true);
+        percentText.setGravity(Gravity.END);
+        progressRow.addView(percentText, new LinearLayout.LayoutParams(dp(54), -2));
+        spaced(active, progressRow, 8);
+
+        activeCancel = utilityButton("Отменить загрузку");
+        activeCancel.setTextColor(DANGER);
+        activeCancel.setVisibility(View.GONE);
+        activeCancel.setOnClickListener(v -> {
+            if (currentTaskId != null) {
+                v.setEnabled(false);
+                status.setText("Отменяю…");
+                DownloadService.cancel(this, currentTaskId);
+            }
+        });
+        spaced(active, activeCancel, 10);
 
         afterDownloadActions = new LinearLayout(this);
-        afterDownloadActions.setOrientation(LinearLayout.HORIZONTAL);
         afterDownloadActions.setVisibility(View.GONE);
-        LinearLayout.LayoutParams actionsLp = lp();
-        actionsLp.topMargin = dp(12);
-        root.addView(afterDownloadActions, actionsLp);
-
-        Button open = utilityButton("Открыть");
-        open.setOnClickListener(v -> openLast());
-        afterDownloadActions.addView(open, thirdLp(false, false));
-
-        Button share = utilityButton("Поделиться");
-        share.setOnClickListener(v -> shareLast());
-        afterDownloadActions.addView(share, thirdLp(true, false));
-
-        Button folderAfter = utilityButton("Папка");
-        folderAfter.setOnClickListener(v -> openDownloadsFolder());
-        afterDownloadActions.addView(folderAfter, thirdLp(true, true));
+        addAction(afterDownloadActions, "Открыть", this::openLast, 0);
+        addAction(afterDownloadActions, "Поделиться", this::shareLast, 1);
+        addAction(afterDownloadActions, "Папка", () -> openFilesFolder(lastMime), 2);
+        spaced(active, afterDownloadActions, 8);
 
         retryButton = utilityButton("Повторить");
         retryButton.setVisibility(View.GONE);
@@ -348,67 +423,221 @@ public class MainActivity extends Activity {
                 status.setText("Повторяю…");
             }
         });
-        LinearLayout.LayoutParams retryLp = lp();
-        retryLp.topMargin = dp(10);
-        root.addView(retryButton, retryLp);
+        spaced(active, retryButton, 8);
 
-        queueTitle = text("Очередь", 18, TEXT, true);
+        queueTitle = text("Очередь", 19, TEXT, true);
         queueTitle.setVisibility(View.GONE);
-        LinearLayout.LayoutParams queueTitleLp = lp();
-        queueTitleLp.topMargin = dp(24);
-        root.addView(queueTitle, queueTitleLp);
-
-        queueContainer = new LinearLayout(this);
-        queueContainer.setOrientation(LinearLayout.VERTICAL);
+        spaced(root, queueTitle, 18);
+        queueContainer = column();
         root.addView(queueContainer, lp());
+    }
 
-        TextView historyTitle = text("Недавние", 18, TEXT, true);
-        LinearLayout.LayoutParams historyTitleLp = lp();
-        historyTitleLp.topMargin = dp(24);
-        root.addView(historyTitle, historyTitleLp);
+    private void buildFilesPage(LinearLayout root) {
+        root.addView(text("Файлы", 32, TEXT, true), lp());
+        historySearch = field("Поиск по истории");
+        historySearch.setSingleLine(true);
+        historySearch.addTextChangedListener(watch(raw -> refreshHistory()));
+        spaced(root, historySearch, 14);
+        Button folder = utilityButton("Открыть приложение «Файлы»");
+        folder.setOnClickListener(v -> openFilesFolder(null));
+        spaced(root, folder, 8);
+        historyContainer = column();
+        spaced(root, historyContainer, 6);
+    }
 
-        historyContainer = new LinearLayout(this);
-        historyContainer.setOrientation(LinearLayout.VERTICAL);
-        root.addView(historyContainer, lp());
+    private void buildHelpPage(LinearLayout root) {
+        root.addView(text("Помощь", 32, TEXT, true), lp());
+        helpCard(root, "Как скачать", "Вставь ссылку, выбери формат и нажми «Скачать». Качество выбирается отдельно и не запускает загрузку.");
+        helpCard(root, "Площадки", "▷  YouTube · VK Video · Rutube\n◉  Instagram · Pinterest · TikTok\n◇  Дзен · Одноклассники\n\nДоступность зависит от самой публикации и площадки.");
+        helpCard(root, "Видео, звук, фото", "Видео: 240p, 480p, 720p или 1080p. Вес примерный. MP3 сохраняет звук. Фото сохраняет изображения и слайды доступной карусели.");
+        helpCard(root, "Когда нужен VPN", VPN_TEXT);
+        helpCard(root, "Если не скачивается", "Проверь, открывается ли сама публикация. Если она закрыта или удалена, загрузка может быть недоступна. При обрыве связи открой очередь и нажми «Продолжить».");
+        Button feedback = utilityButton("Связаться с разработчиком");
+        feedback.setOnClickListener(v -> openUrl("https://t.me/hvat_download_bot"));
+        spaced(root, feedback, 14);
+        Button diagnostic = utilityButton("Скопировать диагностику");
+        diagnostic.setOnClickListener(v -> copyDiagnostics());
+        spaced(root, diagnostic, 8);
+        spaced(root, text("Версия " + BuildConfig.VERSION_NAME, 13, MUTED, false), 12);
+    }
 
-        setContentView(scroll);
+    private void buildProPage(LinearLayout root) {
+        root.addView(text("Хвать PRO", 32, TEXT, true), lp());
+        spaced(root, text("Пока только план. Все функции доступны бесплатно.", 15, MUTED, false), 6);
+        LinearLayout month = panel(root, 18);
+        month.addView(text("В этом месяце", 17, TEXT, true), lp());
+        stats = text("", 16, ACCENT, true);
+        spaced(month, stats, 8);
+        helpCard(root, "Что планируется", "Бесплатно: до 50 загрузок или 4 ГБ за календарный месяц, что наступит раньше. PRO: 100 ₽ в месяц без этих лимитов. Сейчас лимиты и оплата отключены.");
+        refreshStats();
+    }
+
+    private void refreshStats() {
+        if (stats == null) return;
+        String key = new SimpleDateFormat("yyyy-MM", Locale.ROOT).format(new Date());
+        try {
+            JSONObject month = new JSONObject(getSharedPreferences("hvati_prefs", MODE_PRIVATE)
+                    .getString("download_stats_json", "{}")).optJSONObject(key);
+            long count = month == null ? 0 : month.optLong("count");
+            long bytes = month == null ? 0 : month.optLong("bytes");
+            stats.setText(count + " успешных загрузок · " + formatFileSize(bytes));
+        } catch (Exception e) {
+            stats.setText("Статистика недоступна");
+        }
+    }
+
+    private void helpCard(LinearLayout parent, String title, String detail) {
+        LinearLayout card = panel(parent, 12);
+        card.addView(text(title, 16, TEXT, true), lp());
+        spaced(card, text(detail, 14, MUTED, false), 5);
+    }
+
+    private LinearLayout panel(LinearLayout parent, int top) {
+        LinearLayout card = column();
+        card.setBackground(surface(PANEL, 18));
+        card.setPadding(dp(13), dp(12), dp(13), dp(12));
+        spaced(parent, card, top);
+        return card;
+    }
+
+    private void spaced(LinearLayout parent, View child, int top) {
+        LinearLayout.LayoutParams p = lp();
+        p.topMargin = dp(top);
+        parent.addView(child, p);
+    }
+
+    private void addAction(LinearLayout row, String label, Runnable action, int index) {
+        Button button = utilityButton(label);
+        button.setTextSize(12);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1f);
+        if (index > 0) p.leftMargin = dp(4);
+        row.addView(button, p);
+        button.setOnClickListener(v -> action.run());
+    }
+
+    private EditText field(String hint) {
+        EditText box = new EditText(this);
+        box.setTextColor(TEXT);
+        box.setHintTextColor(MUTED);
+        box.setHint(hint);
+        box.setTextSize(15);
+        box.setMinHeight(dp(48));
+        box.setBackground(surface(BUTTON, 12));
+        box.setPadding(dp(11), dp(9), dp(11), dp(9));
+        return box;
+    }
+
+    private TextWatcher watch(java.util.function.Consumer<String> action) {
+        return new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                action.accept(s.toString());
+            }
+            @Override public void afterTextChanged(Editable s) { }
+        };
+    }
+
+    private GradientDrawable surface(int color, int radius) {
+        GradientDrawable base = new GradientDrawable();
+        base.setColor(color);
+        base.setCornerRadius(dp(radius));
+        return base;
+    }
+
+    private Drawable pressable(int color, int radius) {
+        return new RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), surface(color, radius), null);
+    }
+
+    private class NavGlyph extends Drawable {
+        private final int kind;
+        private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        NavGlyph(int kind, int color) { this.kind = kind; ink.setColor(color); }
+
+        @Override public int getIntrinsicWidth() { return dp(21); }
+        @Override public int getIntrinsicHeight() { return dp(21); }
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+        @Override public void setAlpha(int alpha) { ink.setAlpha(alpha); }
+        @Override public void setColorFilter(ColorFilter filter) { ink.setColorFilter(filter); }
+
+        @Override public void draw(Canvas canvas) {
+            canvas.save();
+            canvas.translate(getBounds().left, getBounds().top);
+            canvas.scale(getBounds().width() / 24f, getBounds().height() / 24f);
+            ink.setStrokeWidth(1.7f);
+            ink.setStyle(Paint.Style.STROKE);
+            ink.setStrokeCap(Paint.Cap.ROUND);
+            ink.setStrokeJoin(Paint.Join.ROUND);
+            Path lines = new Path();
+            switch (kind) {
+                case 0:
+                    lines.moveTo(12, 4); lines.lineTo(12, 16);
+                    lines.moveTo(8, 12); lines.lineTo(12, 16); lines.lineTo(16, 12);
+                    lines.moveTo(4, 17); lines.lineTo(4, 21); lines.lineTo(20, 21); lines.lineTo(20, 17);
+                    break;
+                case 1:
+                    lines.moveTo(3, 5); lines.lineTo(10, 5); lines.lineTo(12, 8);
+                    lines.lineTo(21, 8); lines.lineTo(21, 20); lines.lineTo(3, 20); lines.close();
+                    break;
+                case 2:
+                    canvas.drawCircle(12, 12, 9, ink);
+                    lines.moveTo(9, 10); lines.cubicTo(9, 6.5f, 15, 6.5f, 15, 10);
+                    lines.cubicTo(15, 12, 12, 12.5f, 12, 14);
+                    lines.moveTo(12, 17); lines.lineTo(12, 17.15f);
+                    break;
+                default:
+                    lines.moveTo(12, 3); lines.lineTo(21, 9); lines.lineTo(12, 21);
+                    lines.lineTo(3, 9); lines.close();
+                    lines.moveTo(3, 9); lines.lineTo(21, 9);
+            }
+            canvas.drawPath(lines, ink);
+            canvas.restore();
+        }
+    }
+
+    private boolean isVideoMode(String mode) {
+        return "240".equals(mode) || "480".equals(mode) || "720".equals(mode) || "1080".equals(mode);
     }
 
     private void selectMode(String mode) {
+        if (!isVideoMode(mode) && !"mp3".equals(mode) && !"images".equals(mode)) mode = "720";
         selectedMode = mode;
-        getSharedPreferences("hvati_prefs", MODE_PRIVATE).edit().putString("selected_mode", mode).apply();
-        boolean video = !("mp3".equals(mode) || "images".equals(mode));
-        if (qualityRow1 != null) qualityRow1.setVisibility(video ? View.VISIBLE : View.GONE);
-        if (qualityRow2 != null) qualityRow2.setVisibility(video ? View.VISIBLE : View.GONE);
-        Button[] buttons = {mode240, mode480, mode720, mode1080, modeMp3, imageMode};
-        String[] ids = {"240","480","720","1080","mp3","images"};
-        for (int i=0;i<buttons.length;i++) if (buttons[i]!=null) {
-            buttons[i].setBackgroundColor(ids[i].equals(mode) ? Color.rgb(45,76,74) : BUTTON);
+        boolean video = isVideoMode(mode);
+        if (video) lastVideoMode = mode;
+        getSharedPreferences("hvati_prefs", MODE_PRIVATE).edit()
+                .putString("selected_mode", mode).putString("last_video_mode", lastVideoMode).apply();
+        qualityRow1.setVisibility(video ? View.VISIBLE : View.GONE);
+        qualityRow2.setVisibility(video ? View.VISIBLE : View.GONE);
+        audioEstimate.setVisibility("mp3".equals(mode) && audioEstimate.length() > 0 ? View.VISIBLE : View.GONE);
+        Button[] buttons = {mode240, mode480, mode720, mode1080, modeMp3, imageMode, videoType};
+        String[] ids = {"240", "480", "720", "1080", "mp3", "images", "video"};
+        for (int i = 0; i < buttons.length; i++) {
+            boolean chosen = ids[i].equals(mode) || ("video".equals(ids[i]) && video);
+            buttons[i].setSelected(chosen);
+            buttons[i].setTextColor(chosen ? ACCENT : TEXT);
+            buttons[i].setBackground(pressable(chosen ? SELECTED : BUTTON, 12));
         }
     }
 
     private Button makeModeButton(String label, String mode) {
-        Button b = new Button(this);
-        b.setAllCaps(false);
-        b.setText(label);
-        b.setTextSize(16);
-        b.setTextColor(TEXT);
-        b.setBackgroundColor(BUTTON);
-        b.setOnClickListener(v -> selectMode(mode));
-        LinearLayout.LayoutParams p = lp();
-        p.topMargin = dp(9);
-        b.setLayoutParams(p);
-        return b;
+        Button button = utilityButton(label);
+        button.setOnClickListener(v -> selectMode(mode));
+        return button;
     }
 
     private Button utilityButton(String label) {
-        Button b = new Button(this);
-        b.setAllCaps(false);
-        b.setText(label);
-        b.setTextSize(14);
-        b.setTextColor(Color.rgb(190, 199, 211));
-        b.setBackgroundColor(Color.rgb(25, 29, 35));
-        return b;
+        Button button = new Button(this);
+        button.setAllCaps(false);
+        button.setText(label);
+        button.setTextSize(14);
+        button.setTextColor(TEXT);
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        button.setMinHeight(dp(48));
+        button.setMinimumHeight(0);
+        button.setPadding(dp(8), dp(8), dp(8), dp(8));
+        button.setBackground(pressable(BUTTON, 12));
+        return button;
     }
 
     private void enqueue(String mode) {
@@ -419,8 +648,12 @@ public class MainActivity extends Activity {
         }
         getSharedPreferences("hvati_prefs", MODE_PRIVATE).edit().putString("last_mode", mode).apply();
         DownloadService.enqueue(this, url, mode);
+        InputMethodManager keyboard = getSystemService(InputMethodManager.class);
+        if (keyboard != null) keyboard.hideSoftInputFromWindow(urlBox.getWindowToken(), 0);
+        urlBox.clearFocus();
+        afterDownloadActions.setVisibility(View.GONE);
         status.setText("Добавлено в очередь");
-        progressDetails.setText(labelFor(mode));
+        progressDetails.setText(platformName(url) + " · " + labelFor(mode));
         retryButton.setVisibility(View.GONE);
     }
 
@@ -442,12 +675,14 @@ public class MainActivity extends Activity {
         progressBar.setProgress(100);
         percentText.setText("100%");
         status.setText("Готово");
-        progressDetails.setText(intent.getStringExtra(DownloadService.EXTRA_NAME));
+        String detail = intent.getStringExtra(DownloadService.EXTRA_DETAILS);
+        progressDetails.setText(detail == null ? intent.getStringExtra(DownloadService.EXTRA_NAME) : detail);
         lastMime = intent.getStringExtra(DownloadService.EXTRA_MIME);
         lastUris = parseUris(intent.getStringExtra(DownloadService.EXTRA_URIS_JSON));
         afterDownloadActions.setVisibility(lastUris.isEmpty() ? View.GONE : View.VISIBLE);
         retryButton.setVisibility(View.GONE);
         refreshHistory();
+        refreshStats();
     }
 
     private void handleError(Intent intent) {
@@ -455,22 +690,63 @@ public class MainActivity extends Activity {
         failedUrl = intent.getStringExtra(DownloadService.EXTRA_URL);
         failedMode = intent.getStringExtra(DownloadService.EXTRA_MODE);
         progressBar.setIndeterminate(false);
+        progressBar.setProgress(0);
         percentText.setText("—");
-        status.setText("Ошибка");
-        String rawError = message == null ? "" : message;
-        progressDetails.setText(rawError.contains("Requested format") ? "Нет подходящего формата. Попробуй другое качество." : rawError.contains("Unexpected response") ? "Сайт вернул неожиданный ответ. Проверь доступ через браузер и VPN." : rawError);
-        progressDetails.setOnLongClickListener(v -> { android.content.ClipboardManager c = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE); if(c!=null)c.setPrimaryClip(android.content.ClipData.newPlainText("Hvati error", rawError)); return true; });
-        retryButton.setVisibility("Отменено".equals(message) ? View.GONE : View.VISIBLE);
+        String raw = message == null ? "" : message.toLowerCase(Locale.ROOT);
+        String userMessage = classifyError(raw);
+        status.setText("Отменено".equals(userMessage) ? "Загрузка отменена" : "Не удалось завершить");
+        progressDetails.setText(userMessage);
+        retryButton.setVisibility("Отменено".equals(userMessage) || failedUrl == null || failedMode == null
+                ? View.GONE : View.VISIBLE);
+        refreshHistory();
+    }
+
+    private String classifyError(String error) {
+        if (error.contains("отмен") || error.contains("cancelled_by_user")) return "Отменено";
+        if (error.contains("свободного места") || error.contains("недостаточно места")
+                || error.contains("enospc") || error.contains("no space")) return "Недостаточно места на телефоне.";
+        if (error.contains("not a bot")) return "YouTube требует проверку или вход. Повтор загрузки не всегда поможет.";
+        if (error.contains("авторизац") || error.contains("sign in") || error.contains("login required") || error.contains("требуется вход") || error.contains("требует вход"))
+            return "Для этой публикации требуется авторизация.";
+        if (error.contains("js runtime") || error.contains("challenge") || error.contains("javascript"))
+            return "Не удалось обработать сценарий площадки. Скопируй диагностику в разделе «Помощь».";
+        if (error.contains("формат") || error.contains("requested format")) return "Нет подходящего формата. Попробуй другое качество.";
+        if (error.contains("удален") || error.contains("удалён") || error.contains("video unavailable")
+                || error.contains("has been removed")) return "Публикация удалена или недоступна.";
+        if (error.contains("истек") || error.contains("истёк") || error.contains("expired"))
+            return "Срок ссылки истёк. Скопируй новую ссылку на публикацию.";
+        if (error.contains("неизвестный хост") || error.contains("unknownhost") || error.contains("resolve")
+                || error.contains("нет интернет") || error.contains("network is unreachable")) return "Нет связи с площадкой. Проверь интернет.";
+        if (error.contains("недоступ") || error.contains("timed out") || error.contains("timeout"))
+            return "Площадка не ответила. Попробуй ещё раз позже.";
+        if (error.contains("неожидан") || error.contains("изменила способ") || error.contains("unexpected response"))
+            return "Площадка вернула неожиданный ответ. Проверь, открывается ли сама публикация.";
+        if (error.contains("ffmpeg") || error.contains("ffprobe") || error.contains("склейк")
+                || error.contains("конверт") || error.contains("обработк")) return "Не удалось обработать файл.";
+        if (error.contains("сохра") || error.contains("запис") || error.contains("mediastore"))
+            return "Не удалось сохранить файл.";
+        if (error.contains("прерва") || error.contains("прервалось") || error.contains("interrupted") || error.contains("reset by peer"))
+            return "Загрузка прервалась. Проверь сеть и попробуй продолжить.";
+        return "Не получилось скачать. Подробности можно скопировать в разделе «Помощь».";
+    }
+
+    private void copyDiagnostics() {
+        String report = DownloadService.copyDiagnostics(this);
+        if (report == null || report.trim().isEmpty()) report = "Хвать " + BuildConfig.VERSION_NAME
+                + " · Android " + Build.VERSION.SDK_INT + "\nЖурнал пока пуст.";
+        ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+        if (clipboard != null) {
+            clipboard.setPrimaryClip(ClipData.newPlainText("Диагностика Хвать", report));
+            Toast.makeText(this, "Диагностика скопирована", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void renderQueue(String json) {
+        String previousTask = currentTaskId;
+        String observedTask = null;
         queueContainer.removeAllViews();
-        if (json == null) {
-            queueTitle.setVisibility(View.GONE);
-            return;
-        }
         try {
-            JSONArray arr = new JSONArray(json);
+            JSONArray arr = new JSONArray(json == null ? "[]" : json);
             queueTitle.setVisibility(arr.length() == 0 ? View.GONE : View.VISIBLE);
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject item = arr.getJSONObject(i);
@@ -478,117 +754,168 @@ public class MainActivity extends Activity {
                 String mode = item.getString("mode");
                 String state = item.getString("state");
                 String url = item.optString("url", "");
+                boolean paused = "paused".equals(state);
+                boolean current = "current".equals(state);
+                if (current) observedTask = id;
 
-                LinearLayout row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setPadding(0, dp(4), 0, dp(4));
-
-                TextView label = text(
-                        ("current".equals(state) ? "Качаю · " : "Ждёт · ")
-                                + labelFor(mode) + " · " + host(url),
-                        13,
-                        MUTED,
-                        false
-                );
-                row.addView(label, new LinearLayout.LayoutParams(
-                        0,
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        1f
-                ));
-
-                Button cancel = utilityButton("×");
-                cancel.setOnClickListener(v -> DownloadService.cancel(this, id));
-                row.addView(cancel, new LinearLayout.LayoutParams(dp(52), dp(44)));
-                queueContainer.addView(row, lp());
+                LinearLayout row = panel(queueContainer, 6);
+                String mark = current ? "В работе" : paused ? "Прервано" : "В очереди";
+                row.addView(text(mark + " · " + labelFor(mode) + " · " + platformName(url), 14, TEXT, true), lp());
+                if (paused || !current) {
+                    LinearLayout actions = new LinearLayout(this);
+                    if (paused) addAction(actions, "Продолжить", () -> DownloadService.resume(this, id), 0);
+                    addAction(actions, paused ? "Убрать из очереди" : "Отменить",
+                            () -> DownloadService.cancel(this, id), paused ? 1 : 0);
+                    spaced(row, actions, 4);
+                }
             }
-        } catch (Throwable e) {
+        } catch (Exception e) {
             queueTitle.setVisibility(View.GONE);
         }
+        currentTaskId = observedTask;
+        if (!java.util.Objects.equals(previousTask, observedTask)) activeCancel.setEnabled(true);
+        activeCancel.setVisibility(observedTask == null ? View.GONE : View.VISIBLE);
     }
 
     private void refreshHistory() {
+        if (historyContainer == null) return;
         historyContainer.removeAllViews();
         try {
             SharedPreferences prefs = getSharedPreferences("hvati_prefs", MODE_PRIVATE);
             JSONArray history = new JSONArray(prefs.getString("history_json", "[]"));
-            if (history.length() == 0) {
-                TextView empty = text("Пока пусто", 13, MUTED, false);
-                LinearLayout.LayoutParams p = lp();
-                p.topMargin = dp(8);
-                historyContainer.addView(empty, p);
-                return;
-            }
-
-            SimpleDateFormat time = new SimpleDateFormat("HH:mm", Locale.getDefault());
-            for (int i = 0; i < Math.min(8, history.length()); i++) {
-                JSONObject item = history.getJSONObject(i);
-                ArrayList<Uri> uris = parseUris(item.getJSONArray("uris").toString());
-                String mime = item.optString("mime", "*/*");
+            String query = historySearch.getText().toString().trim().toLowerCase(Locale.ROOT);
+            SimpleDateFormat time = new SimpleDateFormat("dd.MM.yyyy · HH:mm", Locale.getDefault());
+            int count = 0;
+            for (int i = 0; i < history.length(); i++) {
+                JSONObject item = history.optJSONObject(i);
+                if (item == null) continue;
                 String name = item.optString("name", "Файл");
-                String mode = labelFor(item.optString("mode", ""));
-                long timestamp = item.optLong("time", 0);
+                String url = item.optString("url", "");
+                String site = platformName(url);
+                String mode = item.optString("mode", "");
+                String date = item.optLong("time") > 0 ? time.format(new Date(item.optLong("time"))) : "Дата неизвестна";
+                String state = item.optString("status", "complete");
+                boolean failed = "failed".equals(state) || "error".equals(state);
+                String statusLabel = failed ? "Не завершено" : "Сохранено";
+                if (!(name + " " + site + " " + labelFor(mode) + " " + date + " " + statusLabel)
+                        .toLowerCase(Locale.ROOT).contains(query)) continue;
+                count++;
+                JSONArray fileUris = item.optJSONArray("uris");
+                ArrayList<Uri> uris = parseUris(fileUris == null ? null : fileUris.toString());
+                String mime = item.optString("mime", "*/*");
+                long bytes = item.optLong("bytes", -1);
+                String subtitle = site + " · " + labelFor(mode) + " · " + statusLabel;
+                if (bytes >= 0) subtitle += " · " + formatFileSize(bytes);
 
-                LinearLayout row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setPadding(0, dp(5), 0, dp(5));
-
-                Button open = utilityButton(
-                        shorten(name, 34) + "\n" + mode + " · " + time.format(new Date(timestamp))
-                );
-                open.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-                open.setOnClickListener(v -> openUris(uris, mime));
-                row.addView(open, new LinearLayout.LayoutParams(0, dp(62), 1f));
-
-                Button share = utilityButton("↗");
-                share.setOnClickListener(v -> shareUris(uris, mime));
-                LinearLayout.LayoutParams shareLp = new LinearLayout.LayoutParams(dp(58), dp(62));
-                shareLp.leftMargin = dp(6);
-                row.addView(share, shareLp);
-
-                historyContainer.addView(row, lp());
+                LinearLayout card = panel(historyContainer, 9);
+                card.addView(text(name, 16, TEXT, true), lp());
+                spaced(card, text(subtitle, 13, MUTED, false), 5);
+                spaced(card, text(date, 12, MUTED, false), 4);
+                LinearLayout actions = new LinearLayout(this);
+                if (failed && !url.isEmpty()) {
+                    addAction(actions, "Повторить", () -> {
+                        selectTab(0);
+                        DownloadService.enqueue(this, url, mode);
+                    }, 0);
+                    addAction(actions, "Убрать запись", () -> confirmRemove(item), 1);
+                } else if (!uris.isEmpty()) {
+                    addAction(actions, "Открыть", () -> openUris(uris, mime), 0);
+                    addAction(actions, "Поделиться", () -> shareUris(uris, mime), 1);
+                    addAction(actions, "Убрать запись", () -> confirmRemove(item), 2);
+                } else {
+                    addAction(actions, "Убрать запись", () -> confirmRemove(item), 0);
+                }
+                spaced(card, actions, 7);
             }
-        } catch (Throwable e) {
-            historyContainer.addView(text("История недоступна", 13, MUTED, false), lp());
+            if (count == 0) spaced(historyContainer,
+                    text(query.isEmpty() ? "Пока нет загрузок" : "Ничего не найдено", 14, MUTED, false), 12);
+        } catch (Exception e) {
+            spaced(historyContainer, text("История недоступна", 14, MUTED, false), 12);
         }
+    }
+
+    private void confirmRemove(JSONObject record) {
+        new AlertDialog.Builder(this).setTitle("Убрать запись?")
+                .setMessage("Скачанный файл останется на телефоне, и статистика загрузок не изменится.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Убрать", (dialog, which) -> removeHistoryRecord(record))
+                .show();
+    }
+
+    private void removeHistoryRecord(JSONObject record) {
+        SharedPreferences prefs = getSharedPreferences("hvati_prefs", MODE_PRIVATE);
+        synchronized (prefs) {
+            try {
+                JSONArray old = new JSONArray(prefs.getString("history_json", "[]"));
+                JSONArray visible = new JSONArray();
+                boolean removed = false;
+                for (int i = 0; i < old.length(); i++) {
+                    JSONObject item = old.optJSONObject(i);
+                    if (!removed && item != null && item.toString().equals(record.toString())) {
+                        removed = true;
+                    } else {
+                        visible.put(old.get(i));
+                    }
+                }
+                if (removed) prefs.edit().putString("history_json", visible.toString()).apply();
+            } catch (Exception e) {
+                Toast.makeText(this, "Не удалось убрать запись", Toast.LENGTH_SHORT).show();
+            }
+        }
+        refreshHistory();
+    }
+
+    private String platformName(String url) {
+        String domain = host(url).toLowerCase(Locale.ROOT);
+        if (domainMatches(domain, "youtube.com", "youtu.be", "youtube-nocookie.com")) return "YouTube";
+        if (domainMatches(domain, "vkvideo.ru", "vk.com", "vk.ru", "vk.cc")) return "VK Video";
+        if (domainMatches(domain, "rutube.ru")) return "Rutube";
+        if (domainMatches(domain, "instagram.com")) return "Instagram";
+        if (domainMatches(domain, "pin.it", "pinterest.com", "pinterest.ru")) return "Pinterest";
+        if (domainMatches(domain, "tiktok.com")) return "TikTok";
+        if (domainMatches(domain, "dzen.ru", "zen.yandex.ru")) return "Дзен";
+        if (domainMatches(domain, "ok.ru", "odnoklassniki.ru")) return "Одноклассники";
+        return domain;
+    }
+
+    private boolean domainMatches(String source, String... options) {
+        for (String domain : options) {
+            if (source.equals(domain) || source.endsWith("." + domain)) return true;
+        }
+        return false;
     }
 
     private void updateRecommendation(String raw) {
-        String lower = raw.toLowerCase(Locale.ROOT);
-        if (lower.contains("tiktok.com") || lower.contains("youtube.com") || lower.contains("youtu.be") || lower.contains("pinterest.") || lower.contains("pin.it") || lower.contains("instagram.com")) {
-            recommendation.setText("Если видео открывается через VPN, скачивай через него же. При раздельном туннелировании добавь Хвать в VPN.");
+        String url = extractUrl(raw);
+        if (url == null) {
+            platform.setText("Площадка появится после вставки ссылки");
+            recommendation.setVisibility(View.GONE);
             return;
         }
-        if (lower.contains("instagram.com/p/")
-                || lower.matches(".*\\.(jpg|jpeg|png|webp|gif|avif|heic)(\\?.*)?$")) {
-            recommendation.setText("Похоже на фото или карусель · жми «Фото / карусель»");
-        } else if (lower.contains("instagram.com/reel/")) {
-            recommendation.setText("Reels · обычно хватает 720P");
-        } else if (lower.contains("vkvideo")
-                || lower.contains("vk.com/video")
-                || lower.contains("vk.ru/video")) {
-            recommendation.setText("VK Video · включён быстрый режим по кускам");
-        } else {
-            recommendation.setText("Видео · YouTube, VK, TikTok, Pinterest и другие");
+        String site = platformName(url);
+        String icon;
+        switch (site) {
+            case "YouTube":
+            case "VK Video":
+            case "Rutube": icon = "▷"; break;
+            case "Instagram":
+            case "Pinterest": icon = "◉"; break;
+            case "TikTok": icon = "♫"; break;
+            default: icon = "◇"; break;
         }
-    }
-
-
-    private void showCapabilities() {
-        String message =
-                "Видео: YouTube, VK Video, RuTube, Instagram Reels, Pinterest и другие поддерживаемые сайты.\n\n"
-                + "Фото и Instagram-карусели: сохраняю все слайды.\n\n"
-                + "Умею делать MP3 из видео.\n\nКачество видео: 240P / 480P / 720P / 1080P. Размер рядом с качеством — примерный.\n\n"
-                + "Есть очередь, фоновые загрузки, повтор после обрыва, история и кнопки «Открыть / Поделиться / Папка».\n\n"
-                + "Важно: если сайт у тебя открывается только через VPN, не выключай VPN до конца загрузки. "
-                + "При раздельном туннелировании проверь, что Хвать включён в VPN. TikTok и Pinterest также поддерживаются в зависимости от доступности публикации.";
-
-        new AlertDialog.Builder(this)
-                .setTitle("Что я умею")
-                .setMessage(message)
-                .setPositiveButton("Понятно", null)
-                .show();
+        platform.setText(icon + "  " + site);
+        String hint = "";
+        String low = url.toLowerCase(Locale.ROOT);
+        if (low.matches(".*\\.(jpg|jpeg|png|webp|gif|avif|heic)(\\?.*)?$")
+                || ("Instagram".equals(site) && (low.contains("/p/") || low.contains("/carousel/")))) {
+            hint = "Для фото или карусели выбери «Фото».";
+        }
+        if ("YouTube".equals(site) || "Instagram".equals(site) || "TikTok".equals(site) || "Pinterest".equals(site)) {
+            if (!hint.isEmpty()) hint += "\n";
+            hint += VPN_TEXT;
+        }
+        recommendation.setText(hint);
+        recommendation.setVisibility(hint.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
     private void scheduleProbe(String raw) {
@@ -609,20 +936,18 @@ public class MainActivity extends Activity {
         probeFuture = PROBE_EXECUTOR.submit(() -> {
             if (probeDestroyed || generation != probeGeneration) return;
             try {
-                synchronized (Python.class) {
-                    if (!Python.isStarted()) Python.start(new AndroidPlatform(appContext));
-                }
-                if (probeDestroyed || generation != probeGeneration) return;
-                PyObject result = Python.getInstance().getModule("probe").callAttr("probe", url);
-                JSONObject sizes = new JSONObject(result.toJava(String.class));
+                JSONObject sizes = new JSONObject(PythonEngineClient.probe(appContext, url));
                 runOnUiThread(() -> {
                     if (probeDestroyed || generation != probeGeneration || isFinishing()) return;
                     if (!url.equals(extractUrl(urlBox.getText().toString()))) return;
-                    applySizeLabel(mode240, "240P · эконом", sizes.optLong("240", 0));
-                    applySizeLabel(mode480, "480P", sizes.optLong("480", 0));
-                    applySizeLabel(mode720, "720P", sizes.optLong("720", 0));
-                    applySizeLabel(mode1080, "1080P", sizes.optLong("1080", 0));
-                    applySizeLabel(modeMp3, "MP3 из видео", sizes.optLong("mp3", 0));
+                    JSONObject actual = sizes.optJSONObject("actual_quality");
+                    applySizeLabel(mode240, "240p", sizes.optLong("240", 0), actual, "240");
+                    applySizeLabel(mode480, "480p", sizes.optLong("480", 0), actual, "480");
+                    applySizeLabel(mode720, "720p", sizes.optLong("720", 0), actual, "720");
+                    applySizeLabel(mode1080, "1080p", sizes.optLong("1080", 0), actual, "1080");
+                    long bytes = sizes.optLong("mp3", 0);
+                    audioEstimate.setText(bytes > 0 ? "Примерный размер MP3: " + formatFileSize(bytes) : "");
+                    audioEstimate.setVisibility("mp3".equals(selectedMode) && bytes > 0 ? View.VISIBLE : View.GONE);
                 });
             } catch (Exception ignored) {
                 // Optional metadata: keep the ordinary buttons on any failure.
@@ -631,23 +956,31 @@ public class MainActivity extends Activity {
     }
 
     private void resetSizeLabels() {
-        if (mode240 != null) mode240.setText("240P · эконом");
-        if (mode480 != null) mode480.setText("480P");
-        if (mode720 != null) mode720.setText("720P");
-        if (mode1080 != null) mode1080.setText("1080P");
-        if (modeMp3 != null) modeMp3.setText("MP3 из видео");
+        if (mode240 != null) mode240.setText("240p");
+        if (mode480 != null) mode480.setText("480p");
+        if (mode720 != null) mode720.setText("720p");
+        if (mode1080 != null) mode1080.setText("1080p");
+        if (audioEstimate != null) {
+            audioEstimate.setText("");
+            audioEstimate.setVisibility(View.GONE);
+        }
     }
 
-    private void applySizeLabel(Button button, String base, long bytes) {
+    private void applySizeLabel(Button button, String base, long bytes, JSONObject actual, String key) {
         if (button == null) return;
-        button.setText(bytes > 0 ? base + "   ·   ~" + formatApproxSize(bytes) : base);
+        String labels = base;
+        int px = actual == null ? 0 : actual.optInt(key, 0);
+        if (px > 0 && !key.equals(Integer.toString(px))) labels += " → " + px + "p";
+        if (bytes > 0) labels += "\n≈ " + formatFileSize(bytes);
+        button.setText(labels);
     }
 
-    private String formatApproxSize(long bytes) {
+    private String formatFileSize(long bytes) {
+        if (bytes <= 0) return "0 Б";
         double mb = bytes / (1024.0 * 1024.0);
-        if (mb < 1) return "<1 МБ";
-        if (mb < 1000) return String.format(Locale.getDefault(), "%.0f МБ", mb);
-        return String.format(Locale.getDefault(), "%.1f ГБ", mb / 1024.0);
+        if (mb < 1) return String.format(Locale.getDefault(), "%.0f КБ", Math.max(1, bytes / 1024.0));
+        if (mb < 1024) return String.format(Locale.getDefault(), "%.1f МБ", mb);
+        return String.format(Locale.getDefault(), "%.2f ГБ", mb / 1024.0);
     }
 
     private void openLast() {
@@ -662,7 +995,9 @@ public class MainActivity extends Activity {
         if (uris == null || uris.isEmpty()) return;
         try {
             Intent intent = new Intent(Intent.ACTION_VIEW);
-            intent.setDataAndType(uris.get(0), "*/*".equals(mime) ? null : mime);
+            String resolved = mime == null || "*/*".equals(mime)
+                    ? getContentResolver().getType(uris.get(0)) : mime;
+            intent.setDataAndType(uris.get(0), resolved);
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(intent);
         } catch (Throwable e) {
@@ -681,23 +1016,32 @@ public class MainActivity extends Activity {
             share.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris);
         }
         share.setType(mime == null ? "*/*" : mime);
+        ClipData media = ClipData.newUri(getContentResolver(), "Хвать", uris.get(0));
+        for (int i = 1; i < uris.size(); i++) media.addItem(new ClipData.Item(uris.get(i)));
+        share.setClipData(media);
         share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        startActivity(Intent.createChooser(share, "Поделиться"));
+        try {
+            startActivity(Intent.createChooser(share, "Поделиться"));
+        } catch (Exception e) {
+            Toast.makeText(this, "Не нашёл приложение для отправки", Toast.LENGTH_SHORT).show();
+        }
     }
 
-    private void openDownloadsFolder() {
+    private void openFilesFolder(String mime) {
         try {
-            Intent intent = new Intent(Intent.ACTION_VIEW, MediaStore.Downloads.EXTERNAL_CONTENT_URI);
-            startActivity(intent);
-        } catch (Throwable first) {
-            try {
-                Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                picker.addCategory(Intent.CATEGORY_OPENABLE);
-                picker.setType("*/*");
-                startActivity(picker);
-            } catch (Throwable ignored) {
-                Toast.makeText(this, "Открой папку Downloads", Toast.LENGTH_SHORT).show();
+            Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            picker.addCategory(Intent.CATEGORY_OPENABLE);
+            picker.setType("*/*");
+            if (mime != null) {
+                String folder = mime.startsWith("video/") ? "Movies"
+                        : mime.startsWith("audio/") ? "Music" : "Pictures";
+                Uri location = DocumentsContract.buildDocumentUri(
+                        "com.android.externalstorage.documents", "primary:" + folder + "/Hvati");
+                picker.putExtra(DocumentsContract.EXTRA_INITIAL_URI, location);
             }
+            startActivity(picker);
+        } catch (Exception ignored) {
+            Toast.makeText(this, "Открой приложение «Файлы»", Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -732,6 +1076,7 @@ public class MainActivity extends Activity {
     }
 
     private String labelFor(String mode) {
+        if (mode == null) return "";
         switch (mode) {
             case "240": return "240P";
             case "480": return "480P";
@@ -769,14 +1114,14 @@ public class MainActivity extends Activity {
     }
 
     private LinearLayout.LayoutParams halfLp(boolean right) {
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(52), 1f);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1f);
         if (right) p.leftMargin = dp(5);
         else p.rightMargin = dp(5);
         return p;
     }
 
     private LinearLayout.LayoutParams thirdLp(boolean leftGap, boolean noRightGap) {
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1f);
         if (leftGap) p.leftMargin = dp(4);
         if (!noRightGap) p.rightMargin = dp(4);
         return p;
@@ -784,11 +1129,6 @@ public class MainActivity extends Activity {
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
-    }
-
-    private String shorten(String value, int max) {
-        if (value == null) return "Файл";
-        return value.length() <= max ? value : value.substring(0, max - 1) + "…";
     }
 
     private void requestNotificationsIfNeeded() {
